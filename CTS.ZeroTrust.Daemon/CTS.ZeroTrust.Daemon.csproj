@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk.Worker">
+
+  <!-- ========================================================================== -->
+  <!-- CEL-TECH-SERV PTY LTD: PRIVILEGED ZERO TRUST DAEMON & OSSC AGENT           -->
+  <!-- Runs as Windows Service (SYSTEM), Gentoo OpenRC / Linux daemon, or launchd -->
+  <!-- License: GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later) -->
+  <!-- ========================================================================== -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>CTS.ZeroTrust.Daemon</RootNamespace>
+    <AssemblyName>CTS.ZeroTrust.Daemon</AssemblyName>
+
+    <Company>Cel-Tech-Serv Pty Ltd</Company>
+    <Product>CTS Zero Trust Engine &amp; Open Source Secure Central</Product>
+    <Copyright>Copyright (C) 2026 Cel-Tech-Serv Pty Ltd</Copyright>
+    <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="8.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="8.0.0" />
+    <PackageReference Include="System.IO.FileSystem.AccessControl" Version="5.0.0" />
+  </ItemGroup>
+
+  <!-- Bundle native Wintun / WireGuard DLLs automatically when building on Windows -->
+  <ItemGroup>
+    <Content Include="wireguard.dll" Condition="Exists('wireguard.dll')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="wintun.dll" Condition="Exists('wintun.dll')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\CTS.ZeroTrust.Core\CTS.ZeroTrust.Core.csproj" />
+  </ItemGroup>
+
+</Project>

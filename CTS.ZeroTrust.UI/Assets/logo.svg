@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+    <defs>
+        <mask id="gap-mask-login">
+            <rect width="100" height="100" fill="white" />
+            <polygon points="5,100 40,15 75,100" fill="black" stroke="black" stroke-width="3.5" stroke-linejoin="miter"/>
+        </mask>
+    </defs>
+    <polygon points="50,100 75,40 100,100" fill="#007b5f" mask="url(#gap-mask-login)"/>
+    <polygon points="5,100 40,15 75,100" fill="#3f5bca"/>
+</svg>

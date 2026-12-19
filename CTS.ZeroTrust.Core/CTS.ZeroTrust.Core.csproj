@@ -1,0 +1,28 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- ========================================================================== -->
+  <!-- CEL-TECH-SERV PTY LTD: CROSS-PLATFORM ZERO TRUST CORE LIBRARY              -->
+  <!-- Single codebase targeting Windows, Linux, macOS, and future mobile targets -->
+  <!-- License: GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later) -->
+  <!-- ========================================================================== -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>CTS.ZeroTrust.Core</RootNamespace>
+    <AssemblyName>CTS.ZeroTrust.Core</AssemblyName>
+
+    <Company>Cel-Tech-Serv Pty Ltd</Company>
+    <Product>CTS Zero Trust Engine &amp; Open Source Secure Central</Product>
+    <Copyright>Copyright (C) 2026 Cel-Tech-Serv Pty Ltd</Copyright>
+    <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Pulls cross-platform native libsodium runtimes (win/linux/osx/ios/android) -->
+    <PackageReference Include="Sodium.Core" Version="1.4.1" />
+    <!-- Used on Windows for LocalMachine DPAPI master-key sealing; guarded by OperatingSystem.IsWindows() -->
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.9" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,42 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- ========================================================================== -->
+  <!-- CEL-TECH-SERV PTY LTD: CROSS-PLATFORM AVALONIA SDUI THIN CLIENT            -->
+  <!-- Single codebase for Windows, Gentoo/Linux, and macOS                       -->
+  <!-- License: GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later) -->
+  <!-- ========================================================================== -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ApplicationManifest Condition="$([MSBuild]::IsOSPlatform('Windows'))">app.manifest</ApplicationManifest>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+
+    <RootNamespace>CTS.ZeroTrust.UI</RootNamespace>
+    <AssemblyName>CTS.ZeroTrust.UI</AssemblyName>
+
+    <Company>Cel-Tech-Serv Pty Ltd</Company>
+    <Product>CTS Zero Trust Engine</Product>
+    <Copyright>Copyright (C) 2026 Cel-Tech-Serv Pty Ltd</Copyright>
+    <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.0.0" />
+    <PackageReference Include="Avalonia.Controls.DataGrid" Version="12.0.0" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.0.0" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.0.0" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.0.0" />
+    <!-- Pure managed PNG QR generator (zero System.Drawing / Windows GDI+ dependency) -->
+    <PackageReference Include="QRCoder" Version="1.6.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AvaloniaResource Include="Assets/**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\CTS.ZeroTrust.Core\CTS.ZeroTrust.Core.csproj" />
+  </ItemGroup>
+
+</Project>

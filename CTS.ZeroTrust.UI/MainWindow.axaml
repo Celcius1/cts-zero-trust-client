@@ -1,0 +1,499 @@
+<!-- ========================================================================== -->
+<!-- CTS ZERO TRUST ENGINE - AGNOSTIC SDUI DESKTOP CLIENT SHELL                 -->
+<!-- Copyright (C) 2026 Cel-Tech-Serv Pty Ltd (https://celtechserv.com)         -->
+<!-- License: GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later) -->
+<!-- ========================================================================== -->
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:local="clr-namespace:CTS.ZeroTrust.UI"
+        mc:Ignorable="d" d:DesignWidth="1024" d:DesignHeight="720"
+        Width="1024" Height="720"
+        WindowState="Maximized"
+        WindowStartupLocation="CenterScreen"
+        x:Class="CTS.ZeroTrust.UI.MainWindow"
+        Title="CTS Zero Trust Engine - Secure Client | Cel-Tech-Serv Pty Ltd"
+        Icon="avares://CTS.ZeroTrust.UI/Assets/logo.ico"
+        Background="#0f172a"
+        RequestedThemeVariant="Dark"
+        KeyDown="OnWindowKeyDown">
+
+    <Window.Styles>
+        <Style Selector="TextBox">
+            <Setter Property="SelectionBrush" Value="#3f5bca"/>
+            <Setter Property="SelectionForegroundBrush" Value="#ffffff"/>
+            <Setter Property="CaretBrush" Value="#d4af37"/>
+        </Style>
+        <Style Selector="TextBox:focus /template/ Border#PART_BorderElement">
+            <Setter Property="Background" Value="#1e293b"/>
+            <Setter Property="BorderBrush" Value="#d4af37"/>
+        </Style>
+        <Style Selector="TextBox:focus">
+            <Setter Property="Foreground" Value="#ffffff"/>
+        </Style>
+    </Window.Styles>
+
+    <Panel>
+        <!-- Subtle Cel-Tech-Serv Background Watermark -->
+        <Image Source="avares://CTS.ZeroTrust.UI/Assets/logo.png"
+               Opacity="0.04"
+               Stretch="UniformToFill"
+               IsHitTestVisible="False" />
+
+        <Grid RowDefinitions="Auto, *">
+
+            <!-- ============================================================== -->
+            <!-- TOP BAR: Branding, Server Pin Status, Dual-TTL Clock & Logout  -->
+            <!-- ============================================================== -->
+            <Border Grid.Row="0" Background="#090e1a" BorderBrush="#334155" BorderThickness="0,0,0,1" Padding="20,14">
+                <Grid ColumnDefinitions="*, Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Spacing="12">
+                        <Image Source="avares://CTS.ZeroTrust.UI/Assets/logo.png" Width="30" Height="30"/>
+                        <TextBlock x:Name="WorkspaceHeaderTitle"
+                                   Text="Cel-Tech-Serv Pty Ltd"
+                                   FontSize="19"
+                                   FontWeight="Bold"
+                                   Foreground="#d4af37"
+                                   VerticalAlignment="Center"/>
+                        <Border x:Name="EndpointStatusBadge"
+                                Background="#1e293b"
+                                BorderBrush="#334155"
+                                BorderThickness="1"
+                                CornerRadius="4"
+                                Padding="8,4"
+                                VerticalAlignment="Center">
+                            <TextBlock x:Name="EndpointStatusText"
+                                       Text="DAEMON CHECK..."
+                                       FontSize="11"
+                                       FontFamily="Consolas, Monospace"
+                                       Foreground="#94a3b8"/>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- [LANDMARK START: SECTION_TOPBAR_OPERATOR_CONTROLS] -->
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="12">
+                        <Button x:Name="OperatorProfileBtn"
+                                IsVisible="False"
+                                Click="OnOperatorProfileClicked"
+                                Background="#1e293b"
+                                BorderBrush="#334155"
+                                BorderThickness="1"
+                                CornerRadius="18"
+                                Padding="6,4,12,4"
+                                ToolTip.Tip="Click to upload or change your operator avatar">
+                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <Border Width="28" Height="28" CornerRadius="14" Background="#3f5bca" ClipToBounds="True">
+                                    <Panel>
+                                        <TextBlock x:Name="TopBarAvatarInitials"
+                                                   Text="CTS"
+                                                   FontSize="10"
+                                                   FontWeight="Black"
+                                                   Foreground="#ffffff"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"/>
+                                        <Image x:Name="TopBarAvatarImage"
+                                               Width="28"
+                                               Height="28"
+                                               Stretch="UniformToFill"
+                                               IsVisible="False"/>
+                                    </Panel>
+                                </Border>
+                                <TextBlock x:Name="TopBarUsernameText"
+                                           Text="@operator"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           FontFamily="Consolas, Monospace"
+                                           Foreground="#f8fafc"
+                                           VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+
+                        <Border x:Name="TtlBadgeBorder"
+                                IsVisible="False"
+                                Background="#1e293b"
+                                BorderBrush="#10b981"
+                                BorderThickness="1"
+                                CornerRadius="4"
+                                Padding="10,6"
+                                VerticalAlignment="Center">
+                            <TextBlock x:Name="TtlCountdownText"
+                                       Text="TTL --:--"
+                                       FontSize="12"
+                                       FontWeight="Bold"
+                                       FontFamily="Consolas, Monospace"
+                                       Foreground="#10b981"/>
+                        </Border>
+
+                        <Button x:Name="CloseAppBtn"
+                                Content="BACK TO APPS"
+                                Background="#475569"
+                                Foreground="White"
+                                FontWeight="Bold"
+                                Padding="14,8"
+                                IsVisible="False"
+                                Click="OnCloseAppClicked"/>
+
+                        <Button x:Name="DisconnectBtn"
+                                Content="LOGOUT"
+                                Background="#b91c1c"
+                                Foreground="White"
+                                FontWeight="Bold"
+                                Padding="14,8"
+                                IsVisible="False"
+                                Click="OnLogoutClicked"/>
+                    </StackPanel>
+                    <!-- [LANDMARK END: SECTION_TOPBAR_OPERATOR_CONTROLS] -->
+                </Grid>
+            </Border>
+
+            <!-- ============================================================== -->
+            <!-- MAIN VIEWPORT: Mutually Exclusive Zero-Trust State Panels      -->
+            <!-- ============================================================== -->
+            <Panel Grid.Row="1" Margin="20">
+
+                <!-- STATE 1: Daemon Probe & Tunnel Initialisation -->
+                <Grid x:Name="LoadingPanel" IsVisible="True">
+                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="18" MaxWidth="460">
+                        <ProgressBar x:Name="LoadingProgressBar" IsIndeterminate="True" Width="280" Height="4" Foreground="#3f5bca"/>
+                        <TextBlock x:Name="LoadingStatusText"
+                                   Text="Connecting to Cel-Tech-Serv Privileged Daemon..."
+                                   Foreground="#cbd5e1"
+                                   FontSize="15"
+                                   FontWeight="SemiBold"
+                                   TextAlignment="Center"
+                                   TextWrapping="Wrap"/>
+                        <Button x:Name="RetryDaemonBtn"
+                                Content="RETRY DAEMON CONNECTION"
+                                IsVisible="False"
+                                Click="OnRetryDaemonClicked"
+                                HorizontalAlignment="Center"
+                                Background="#3f5bca"
+                                Foreground="White"
+                                FontWeight="Bold"
+                                Padding="16,10"/>
+                    </StackPanel>
+                </Grid>
+
+                <!-- STATE 1.5: Multi-User Desktop Operator Selector -->
+                <Grid x:Name="ProfileSelectorPanel" IsVisible="False">
+                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="18">
+                        <TextBlock Text="Select Enrolled Operator" Foreground="White" FontSize="24" FontWeight="Bold" TextAlignment="Center"/>
+                        <TextBlock Text="Choose an enrolled identity on this server-pinned endpoint, or enrol an additional operator."
+                                   Foreground="#94a3b8" TextAlignment="Center" Margin="0,0,0,8"/>
+
+                        <!-- [LANDMARK START: SECTION_SAVED_PROFILES_LIST] -->
+                        <ListBox x:Name="SavedProfilesList"
+                                 Background="Transparent"
+                                 BorderThickness="0"
+                                 SelectionChanged="OnLocalProfileSelected"
+                                 HorizontalAlignment="Center">
+                            <ListBox.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <WrapPanel Orientation="Horizontal" MaxWidth="660" HorizontalAlignment="Center"/>
+                                </ItemsPanelTemplate>
+                            </ListBox.ItemsPanel>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate x:DataType="local:LocalProfileModel">
+                                    <Border Background="#1e293b" BorderBrush="#334155" BorderThickness="1" CornerRadius="8"
+                                            Padding="20" Margin="10" Width="195" Cursor="Hand">
+                                        <StackPanel HorizontalAlignment="Center" Spacing="6">
+                                            <Border Width="52" Height="52" CornerRadius="26" Background="#3f5bca"
+                                                    ClipToBounds="True" HorizontalAlignment="Center" Margin="0,0,0,8">
+                                                <Panel>
+                                                    <TextBlock Text="ZTE" FontWeight="Black" FontSize="14" Foreground="#ffffff"
+                                                               IsVisible="{Binding HasNoAvatar}"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                    <Image Source="{Binding LocalAvatar}"
+                                                           IsVisible="{Binding HasAvatar}"
+                                                           Width="52" Height="52" Stretch="UniformToFill"/>
+                                                </Panel>
+                                            </Border>
+                                            <TextBlock Text="{Binding FullName}" FontWeight="Bold" FontSize="14" Foreground="#f8fafc"
+                                                       TextAlignment="Center" TextWrapping="Wrap"/>
+                                            <TextBlock Text="{Binding Username, StringFormat='@\{0\}'}" FontSize="12" Foreground="#d4af37"
+                                                       FontFamily="Consolas, Monospace" TextAlignment="Center"/>
+                                            <TextBlock Text="{Binding EnrolledAtDisplay}" FontSize="10" Foreground="#64748b"
+                                                       TextAlignment="Center"/>
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <!-- [LANDMARK END: SECTION_SAVED_PROFILES_LIST] -->
+
+                        <Button Content="+ ENROL OPERATOR (.CAI)"
+                                Click="OnAddNewProfileClicked"
+                                Background="Transparent"
+                                BorderBrush="#3f5bca"
+                                BorderThickness="2"
+                                Foreground="#f8fafc"
+                                FontWeight="Bold"
+                                Padding="16,10"
+                                HorizontalAlignment="Center"/>
+                    </StackPanel>
+                </Grid>
+
+                <!-- STATE 2: Schema v3 .cai Endpoint Adoption & CSR Handover -->
+                <Grid x:Name="BootstrapPanel" IsVisible="False">
+                    <Border Background="#1e293b" BorderBrush="#334155" BorderThickness="1" CornerRadius="10"
+                            Padding="30" Width="430" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <StackPanel Spacing="14">
+                            <TextBlock Text="Zero-Trust Endpoint Handover" Foreground="#d4af37" FontSize="20" FontWeight="Bold" TextAlignment="Center"/>
+                            <TextBlock Text="Select your encrypted .cai file. The privileged daemon will verify Argon2id integrity, generate an on-device ECDSA P-256 mTLS keypair, and lock this machine to your server."
+                                       Foreground="#94a3b8" FontSize="12" TextWrapping="Wrap" TextAlignment="Center"/>
+
+                            <Button x:Name="SelectCaiBtn"
+                                    Content="Select .cai Onboarding File..."
+                                    Click="OnSelectCaiFileClicked"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Center"
+                                    Background="#334155"
+                                    Foreground="White"
+                                    FontWeight="SemiBold"
+                                    Padding="12"/>
+
+                            <TextBlock x:Name="SelectedCaiFileText"
+                                       Text="No .cai file selected"
+                                       FontSize="12"
+                                       FontFamily="Consolas, Monospace"
+                                       Foreground="#94a3b8"
+                                       TextAlignment="Center"
+                                       TextWrapping="Wrap"/>
+
+                            <TextBox x:Name="BootstrapDisplayNameInput"
+                                     PlaceholderText="Operator Display Name (optional)"
+                                     FontSize="14"
+                                     Padding="10"
+                                     Background="#0f172a"/>
+
+                            <TextBox x:Name="PinInput"
+                                     PlaceholderText=".cai Unlock PIN or Master Password"
+                                     PasswordChar="•"
+                                     FontSize="15"
+                                     Padding="10"
+                                     Background="#0f172a"/>
+
+                            <CheckBox x:Name="ScrubCaiCheckBox"
+                                      Content="Zero-wipe and delete .cai file after adoption"
+                                      IsChecked="True"
+                                      FontSize="12"
+                                      Foreground="#cbd5e1"/>
+
+                            <Button x:Name="BootstrapSubmitBtn"
+                                    Content="Adopt &amp; Lock Endpoint"
+                                    Click="OnBootstrapClicked"
+                                    IsDefault="True"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Center"
+                                    Background="#007b5f"
+                                    Foreground="White"
+                                    FontWeight="Bold"
+                                    Padding="14"/>
+
+                            <Button x:Name="BootstrapCancelBtn"
+                                    Content="Back to Enrolled Operators"
+                                    IsVisible="False"
+                                    Click="OnCancelBootstrapClicked"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Center"
+                                    Background="Transparent"
+                                    BorderBrush="#475569"
+                                    BorderThickness="1"
+                                    Foreground="#94a3b8"
+                                    Padding="10"/>
+
+                            <TextBlock x:Name="BootstrapStatusText"
+                                       IsVisible="False"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       TextAlignment="Center"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- STATE 3: mTLS 1.3 SSO Authentication -->
+                <Grid x:Name="SsoLoginPanel" IsVisible="False">
+                    <Border Background="#1e293b" BorderBrush="#334155" BorderThickness="1" CornerRadius="10"
+                            Padding="30" Width="380" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <StackPanel Spacing="14">
+                            <TextBlock Text="mTLS Operator Login" Foreground="#d4af37" FontSize="20" FontWeight="Bold" TextAlignment="Center"/>
+                            <TextBlock Text="Hardware mTLS 1.3 channel verified via local daemon."
+                                       Foreground="#94a3b8" FontSize="12" TextAlignment="Center"/>
+
+                            <TextBox x:Name="SsoUsername" PlaceholderText="Operator Username" FontSize="15" Padding="10" Background="#0f172a"/>
+                            <TextBox x:Name="SsoPassword" PlaceholderText="Password" PasswordChar="•" FontSize="15" Padding="10" Background="#0f172a"/>
+
+                            <Button x:Name="SsoLoginBtn"
+                                    Content="Unlock Workspace"
+                                    Click="OnSsoLoginClicked"
+                                    IsDefault="True"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Center"
+                                    Background="#3f5bca"
+                                    Foreground="White"
+                                    FontWeight="Bold"
+                                    Padding="14"/>
+
+                            <Button Content="Forgot / Reset Password"
+                                    Click="OnShowResetPanelClicked"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Center"
+                                    Background="Transparent"
+                                    Foreground="#94a3b8"
+                                    FontSize="12"
+                                    Padding="6"/>
+
+                            <Button Content="Switch / Enrol Operator"
+                                    Click="OnSwitchProfileClicked"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Center"
+                                    Background="Transparent"
+                                    BorderBrush="#475569"
+                                    BorderThickness="1"
+                                    Foreground="#cbd5e1"
+                                    Padding="10,8"/>
+
+                            <TextBlock x:Name="SsoErrorText"
+                                       IsVisible="False"
+                                       Foreground="#f87171"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       TextAlignment="Center"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- STATE 3.5: Self-Service 6-Digit Token Password Reset -->
+                <Grid x:Name="PasswordResetPanel" IsVisible="False">
+                    <Border Background="#1e293b" BorderBrush="#334155" BorderThickness="1" CornerRadius="10"
+                            Padding="28" Width="400" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <StackPanel Spacing="12">
+                            <TextBlock Text="Self-Service Password Reset" Foreground="#d4af37" FontSize="19" FontWeight="Bold" TextAlignment="Center"/>
+
+                            <TextBox x:Name="ResetIdentifierInput" PlaceholderText="Username or Email Address" Padding="10" Background="#0f172a"/>
+                            <Button x:Name="RequestResetBtn"
+                                    Content="1. Email 6-Digit Reset Token"
+                                    Click="OnRequestResetTokenClicked"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Center"
+                                    Background="#3f5bca"
+                                    Foreground="White"
+                                    FontWeight="Bold"
+                                    Padding="11"/>
+
+                            <Border Height="1" Background="#334155" Margin="0,4"/>
+
+                            <TextBox x:Name="ResetUsernameInput" PlaceholderText="Username" Padding="10" Background="#0f172a"/>
+                            <TextBox x:Name="ResetTokenInput" PlaceholderText="6-Digit Token from Email" MaxLength="6" Padding="10" Background="#0f172a"/>
+                            <TextBox x:Name="ResetNewPasswordInput" PlaceholderText="New Password (8–128 chars)" PasswordChar="•" Padding="10" Background="#0f172a"/>
+
+                            <Button x:Name="ConfirmResetBtn"
+                                    Content="2. Confirm Reset &amp; Update Password"
+                                    Click="OnConfirmResetClicked"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Center"
+                                    Background="#007b5f"
+                                    Foreground="White"
+                                    FontWeight="Bold"
+                                    Padding="12"/>
+
+                            <Button Content="Back to Login"
+                                    Click="OnBackToLoginClicked"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Center"
+                                    Background="Transparent"
+                                    BorderBrush="#475569"
+                                    BorderThickness="1"
+                                    Foreground="#94a3b8"
+                                    Padding="8"/>
+
+                            <TextBlock x:Name="ResetStatusText"
+                                       IsVisible="False"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       TextAlignment="Center"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- STATE 4: Mandatory First-Login Password Rotation -->
+                <Grid x:Name="ChangePasswordPanel" IsVisible="False">
+                    <Border Background="#1e293b" BorderBrush="#d4af37" BorderThickness="1" CornerRadius="10"
+                            Padding="30" Width="380" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <StackPanel Spacing="14">
+                            <TextBlock Text="Mandatory Password Rotation" Foreground="#d4af37" FontSize="19" FontWeight="Bold" TextAlignment="Center"/>
+                            <TextBlock Text="Rotate your temporary onboarding credential to a permanent password (8–128 characters)."
+                                       Foreground="#cbd5e1" FontSize="12" TextWrapping="Wrap" TextAlignment="Center"/>
+
+                            <TextBox x:Name="NewPasswordInput" PlaceholderText="New Password" PasswordChar="•" FontSize="15" Padding="10" Background="#0f172a"/>
+                            <TextBox x:Name="ConfirmPasswordInput" PlaceholderText="Confirm New Password" PasswordChar="•" FontSize="15" Padding="10" Background="#0f172a"/>
+
+                            <Button x:Name="UpdatePasswordBtn"
+                                    Content="Commit Password &amp; Enter Workspace"
+                                    Click="OnChangePasswordClicked"
+                                    IsDefault="True"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Center"
+                                    Background="#007b5f"
+                                    Foreground="White"
+                                    FontWeight="Bold"
+                                    Padding="14"/>
+
+                            <TextBlock x:Name="PasswordErrorText"
+                                       IsVisible="False"
+                                       Foreground="#f87171"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       TextAlignment="Center"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- STATE 5: Universal 24-Primitive SDUI Workspace & App Host -->
+                <Grid x:Name="WorkspacePanel" IsVisible="False">
+                    <ScrollViewer x:Name="SduiLauncherScroll" VerticalScrollBarVisibility="Auto">
+                        <Grid x:Name="SduiAppContainer" Margin="8"/>
+                    </ScrollViewer>
+
+                    <ContentControl x:Name="DynamicWorkspaceAppContainer" IsVisible="False" Margin="4"/>
+                </Grid>
+
+            </Panel>
+        </Grid>
+
+        <!-- ================================================================== -->
+        <!-- F12 DIAGNOSTIC TRACE OVERLAY (Subscribed to CtsDiagnostics)        -->
+        <!-- ================================================================== -->
+        <Grid x:Name="DebugOverlay" IsVisible="False" Background="#F2090e1a" ZIndex="999">
+            <Grid RowDefinitions="Auto, *, Auto" Margin="24">
+                <TextBlock Grid.Row="0"
+                           Text="Cel-Tech-Serv Pty Ltd — Zero Trust Engine Routine Trace (DEBUG)"
+                           Foreground="#d4af37"
+                           FontWeight="Bold"
+                           FontSize="14"
+                           Margin="0,0,0,12"/>
+
+                <Border Grid.Row="1" Background="#050811" BorderBrush="#334155" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,14">
+                    <ScrollViewer x:Name="DebugScroll">
+                        <TextBlock x:Name="DebugLogText"
+                                   Foreground="#10b981"
+                                   FontSize="12"
+                                   FontFamily="Consolas, Monospace"
+                                   TextWrapping="Wrap"/>
+                    </ScrollViewer>
+                </Border>
+
+                <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10">
+                    <TextBlock Text="Press F12 to toggle overlay" Foreground="#94a3b8" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                    <Button Content="Clear Logs" Click="OnClearLogsClicked" Background="#334155" Foreground="White" Padding="14,8"/>
+                    <Button Content="Copy Logs" Click="OnCopyLogsClicked" Background="#3f5bca" Foreground="White" FontWeight="Bold" Padding="14,8"/>
+                </StackPanel>
+            </Grid>
+        </Grid>
+    </Panel>
+</Window>

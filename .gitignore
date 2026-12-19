@@ -1,0 +1,24 @@
+# .NET Build Outputs
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+
+# Visual Studio / Rider User State
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Installer Staging & Compiled Setup Binaries (Attach .exe to GitHub Releases)
+installer/staging/
+installer/Output/
+
+# Local Cryptographic Test Files
+*.cai
+*.pem
+*.key
+*.pfx
+*.p12
