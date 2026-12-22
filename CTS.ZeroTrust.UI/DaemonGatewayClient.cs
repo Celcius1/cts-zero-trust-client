@@ -28,12 +28,19 @@ public sealed class GatewayApiResult
 
 public sealed class DaemonGatewayClient
 {
-    // RAM-only session state; wiped immediately on logout, TTL expiry, or window close
+    // ==========================================================================
+    // [LANDMARK START: SECTION_GATEWAY_CLIENT_SESSION_SCOPE]
+    // RAM-only session & tenancy scope; wiped on logout, TTL expiry, or exit
+    // Cel-Tech-Serv Pty Ltd - CTS Zero Trust Engine (AGPL-3.0-or-later)
+    // ==========================================================================
     private string _bearerToken = string.Empty;
 
     public string CurrentUserId { get; private set; } = string.Empty;
     public string CurrentUsername { get; private set; } = string.Empty;
     public string CurrentRole { get; private set; } = string.Empty;
+    public string CurrentTenancyId { get; private set; } = "root";
+    public string CurrentTenancyTier { get; private set; } = "ROOT";
+    public bool IsServerOwner { get; private set; }
     public bool IsAuthenticated => !string.IsNullOrEmpty(_bearerToken);
 
     // Fired whenever X-CTS-TTL-Remaining arrives from the C++20 gateway
@@ -42,12 +49,26 @@ public sealed class DaemonGatewayClient
     // Fired when the server enforces Dual-TTL auto-logout (401) or Anti-Scrape quarantine (429)
     public event Action<string>? OnSessionTerminated;
 
-    public void SetAuthenticatedSession(string token, string userId, string username, string role, int initialTtlSeconds)
+    public void SetAuthenticatedSession(
+        string token,
+        string userId,
+        string username,
+        string role,
+        int initialTtlSeconds,
+        string tenancyId = "root",
+        string tenancyTier = "ROOT",
+        bool isServerOwner = false)
     {
         _bearerToken = token;
         CurrentUserId = userId;
         CurrentUsername = username;
         CurrentRole = role;
+        CurrentTenancyId = string.IsNullOrWhiteSpace(tenancyId) ? "root" : tenancyId.Trim();
+        CurrentTenancyTier = string.IsNullOrWhiteSpace(tenancyTier) ? "ROOT" : tenancyTier.Trim();
+        IsServerOwner = isServerOwner;
+
+        CtsDiagnostics.Trace("CTS-UI-AUTH",
+            $"Session bound in RAM: user=@{CurrentUsername} role={CurrentRole} tenancy={CurrentTenancyId} ({CurrentTenancyTier})");
         OnTtlUpdated?.Invoke(initialTtlSeconds);
     }
 
@@ -57,7 +78,13 @@ public sealed class DaemonGatewayClient
         CurrentUserId = string.Empty;
         CurrentUsername = string.Empty;
         CurrentRole = string.Empty;
+        CurrentTenancyId = "root";
+        CurrentTenancyTier = "ROOT";
+        IsServerOwner = false;
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_GATEWAY_CLIENT_SESSION_SCOPE]
+    // ==========================================================================
 
     public Task<DaemonIpcResponse> GetVaultStatusAsync(CancellationToken ct = default) =>
         DaemonIpcTransport.SendToDaemonAsync(new DaemonIpcRequest { Operation = DaemonIpcOp.GetVaultStatus }, 10_000, ct);
