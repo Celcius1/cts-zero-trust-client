@@ -43,10 +43,13 @@ public partial class MainWindow : Window
     private string? _pendingCaiBase64;
     private string? _pendingCaiLocalPath;
     private string _workspaceTitle = "Zero Trust Workspace";
+    private string _activeInlineAppId = string.Empty;
+    private readonly System.Collections.Generic.List<SduiStandaloneAppWindow> _standaloneAppWindows = new();
 
     public MainWindow()
     {
         InitializeComponent();
+        CtsDiagnosticWindow.EnsureCaptureInitialised();
 
         _api = new DaemonGatewayClient();
         _sduiRenderer = new SduiRenderer(this, _api);
@@ -362,7 +365,7 @@ public partial class MainWindow : Window
 
     // ==========================================================================
     // [LANDMARK START: SECTION_SSO_LOGIN_HANDLER]
-    // Authenticates over mTLS 1.3, loads SDUI workspace launcher, and syncs avatar
+    // Authenticates over mTLS 1.3, binds tenancy scope, loads SDUI & syncs avatar
     // ==========================================================================
     private async void OnSsoLoginClicked(object? sender, RoutedEventArgs e)
     {
@@ -401,12 +404,15 @@ public partial class MainWindow : Window
             string userId = root.TryGetProperty("user_id", out JsonElement uidProp) ? uidProp.GetString() ?? user : user;
             string uname = root.TryGetProperty("user", out JsonElement uProp) ? uProp.GetString() ?? user : user;
             string role = root.TryGetProperty("role", out JsonElement rProp) ? rProp.GetString() ?? "User" : "User";
+            string tenancyId = root.TryGetProperty("tenancy_id", out JsonElement tIdProp) ? tIdProp.GetString() ?? "root" : "root";
+            string tenancyTier = root.TryGetProperty("tenancy_tier", out JsonElement tTierProp) ? tTierProp.GetString() ?? "ROOT" : "ROOT";
+            bool isServerOwner = root.TryGetProperty("is_server_owner", out JsonElement soProp) && soProp.ValueKind == JsonValueKind.True;
             int idleTtl = root.TryGetProperty("idle_ttl_seconds", out JsonElement ttlProp) && ttlProp.TryGetInt32(out int t) ? t : 900;
             bool mustChange = root.TryGetProperty("must_change_password", out JsonElement mcProp) && mcProp.GetBoolean();
 
-            _api.SetAuthenticatedSession(token, userId, uname, role, idleTtl);
+            _api.SetAuthenticatedSession(token, userId, uname, role, idleTtl, tenancyId, tenancyTier, isServerOwner);
 
-            TopBarUsernameText.Text = $"@{uname}";
+            TopBarUsernameText.Text = $"@{uname} • {tenancyId}";
             TopBarAvatarInitials.Text = AvatarImageHelper.BuildInitials(uname);
             TopBarAvatarImage.Source = null;
             TopBarAvatarImage.IsVisible = false;
@@ -644,6 +650,9 @@ public partial class MainWindow : Window
 
         // Close every torn-off window across all monitors immediately on logout / TTL expiry
         _sduiRenderer.CloseAllFloatingWindowsForTeardown();
+        CloseAllStandaloneAppWindows();
+        _activeInlineAppId = string.Empty;
+
 
         if (notifyServer && _api.IsAuthenticated)
         {
@@ -813,7 +822,18 @@ public partial class MainWindow : Window
                     if (clonedApp.TryGetProperty("layout", out JsonElement layoutNode) &&
                         layoutNode.ValueKind == JsonValueKind.Object)
                     {
-                        OpenSduiApplication(appId, appTitle, layoutNode);
+                        string launchMode = clonedApp.TryGetProperty("launch_mode", out JsonElement lm) && lm.ValueKind == JsonValueKind.String
+                            ? lm.GetString() ?? string.Empty
+                            : string.Empty;
+
+                        if (launchMode.Equals("window", StringComparison.OrdinalIgnoreCase))
+                        {
+                            OpenStandaloneAppWindow(appId, appTitle, layoutNode);
+                        }
+                        else
+                        {
+                            OpenSduiApplication(appId, appTitle, layoutNode);
+                        }
                     }
                 };
 
@@ -849,17 +869,46 @@ public partial class MainWindow : Window
         DynamicWorkspaceAppContainer.IsVisible = false;
         SduiLauncherScroll.IsVisible = true;
         CloseAppBtn.IsVisible = false;
+        _activeInlineAppId = string.Empty;
 
         ShowOnlyPanel(WorkspacePanel);
+    }
+
+    private void OpenStandaloneAppWindow(string appId, string appTitle, JsonElement layoutNode)
+    {
+        string effectiveId = string.IsNullOrWhiteSpace(appId) ? appTitle : appId;
+        SduiStandaloneAppWindow? existing = _standaloneAppWindows.FirstOrDefault(w =>
+            w.AppId.Equals(effectiveId, StringComparison.OrdinalIgnoreCase));
+
+        if (existing != null)
+        {
+            existing.Activate();
+            return;
+        }
+
+        var win = new SduiStandaloneAppWindow(this, _api, effectiveId, appTitle, layoutNode);
+        win.Closed += (_, _) => _standaloneAppWindows.Remove(win);
+        _standaloneAppWindows.Add(win);
+        win.Show();
+    }
+
+    private void CloseAllStandaloneAppWindows()
+    {
+        foreach (SduiStandaloneAppWindow win in _standaloneAppWindows.ToList())
+        {
+            win.CloseForTeardown();
+        }
+        _standaloneAppWindows.Clear();
     }
 
     private void OpenSduiApplication(string appId, string appTitle, JsonElement layoutNode)
     {
         _sduiRenderer.CloseAllFloatingWindowsForTeardown();
         _sduiRenderer.ResetRegistry();
-        _sduiRenderer.SetActiveApplicationContext(
-            string.IsNullOrWhiteSpace(appId) ? appTitle : appId,
-            appTitle);
+
+        string effectiveId = string.IsNullOrWhiteSpace(appId) ? appTitle : appId;
+        _activeInlineAppId = effectiveId;
+        _sduiRenderer.SetActiveApplicationContext(effectiveId, appTitle);
 
         Control renderedLayout = _sduiRenderer.RenderComponent(layoutNode);
         DynamicWorkspaceAppContainer.Content = renderedLayout;
@@ -873,10 +922,48 @@ public partial class MainWindow : Window
         Dispatcher.UIThread.Post(() => _sduiRenderer.RestoreSavedFloatingTabsForActiveApp());
     }
 
+    // Allows the Live Layout Designer Window's Publish button to hot-reload OSL in MainWindow immediately
+    public Task NotifyExternalLayoutPublishedAsync() => ReloadActiveInlineApplicationLayoutAsync();
+
+    private async Task ReloadActiveInlineApplicationLayoutAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_activeInlineAppId) || !DynamicWorkspaceAppContainer.IsVisible)
+        {
+            await FetchAndRenderWorkspaceLauncherAsync();
+            return;
+        }
+
+        string targetAppId = _activeInlineAppId;
+        GatewayApiResult res = await _api.GetAsync("/api/v1/sdui/dashboard", silentPoll: false);
+        if (!res.IsSuccess)
+        {
+            return;
+        }
+
+        using JsonDocument doc = JsonDocument.Parse(res.BodyText);
+        if (doc.RootElement.TryGetProperty("apps", out JsonElement apps) && apps.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement app in apps.EnumerateArray())
+            {
+                string id = app.TryGetProperty("app_id", out JsonElement idProp) ? idProp.GetString() ?? "" : "";
+                if (id.Equals(targetAppId, StringComparison.OrdinalIgnoreCase) &&
+                    app.TryGetProperty("layout", out JsonElement layoutNode) &&
+                    layoutNode.ValueKind == JsonValueKind.Object)
+                {
+                    string title = app.TryGetProperty("title", out JsonElement t) ? t.GetString() ?? id : id;
+                    OpenSduiApplication(id, title, layoutNode.Clone());
+                    CtsDiagnostics.Info("CTS-SDUI", $"Hot-reloaded live SDUI layout manifest for '{id}' (F5).");
+                    return;
+                }
+            }
+        }
+    }
+
     private async void OnCloseAppClicked(object? sender, RoutedEventArgs e)
     {
         _sduiRenderer.CloseAllFloatingWindowsForTeardown();
         _sduiRenderer.ResetRegistry();
+        _activeInlineAppId = string.Empty;
         DynamicWorkspaceAppContainer.Content = null;
         DynamicWorkspaceAppContainer.IsVisible = false;
         SduiLauncherScroll.IsVisible = true;
@@ -1001,13 +1088,18 @@ public partial class MainWindow : Window
     }
 
     // ==========================================================================
-    // F12 DIAGNOSTIC CONSOLE & WINDOW LIFECYCLE
+    // F12 DIAGNOSTIC CONSOLE, F5 LAYOUT HOT-RELOAD & WINDOW LIFECYCLE
     // ==========================================================================
-    public void OnWindowKeyDown(object? sender, KeyEventArgs e)
+    public async void OnWindowKeyDown(object? sender, KeyEventArgs e)
     {
         if (e.Key == Key.F12)
         {
-            DebugOverlay.IsVisible = !DebugOverlay.IsVisible;
+            e.Handled = true;
+            CtsDiagnosticWindow.Toggle(sender as Window ?? this);
+        }
+        else if (e.Key == Key.F5 && _api.IsAuthenticated && WorkspacePanel.IsVisible)
+        {
+            await ReloadActiveInlineApplicationLayoutAsync();
         }
     }
 
@@ -1033,6 +1125,8 @@ public partial class MainWindow : Window
         _syncTimer.Stop();
         _ttlTicker.Stop();
         _sduiRenderer.CloseAllFloatingWindowsForTeardown();
+        CloseAllStandaloneAppWindows();
+        CtsDiagnosticWindow.ShutdownForExit();
         CtsDiagnostics.OnLogEmitted -= HandleDiagnosticTrace;
         _api.ClearSession();
     }

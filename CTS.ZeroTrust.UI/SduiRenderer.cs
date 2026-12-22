@@ -19,6 +19,7 @@ using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Controls.Shapes;
 using Avalonia.Controls.Templates;
 using Avalonia.Data;
 using Avalonia.Input;
@@ -56,13 +57,21 @@ public sealed class SduiRenderer
     private readonly DaemonGatewayClient _api;
     private readonly WorkspaceWindowLayoutStore _layoutStore = new();
     private readonly List<FloatingTabRegistration> _floatingTabs = new();
+    private readonly Dictionary<string, SduiLiveDesignerWindow> _liveDesignerWindows = new(StringComparer.OrdinalIgnoreCase);
 
-    // Registry of live refresh/filter callbacks indexed by SDUI component ID
     private readonly Dictionary<string, Func<string?, Task>> _refreshTargets = new(StringComparer.OrdinalIgnoreCase);
 
     private string _activeAppId = "workspace_module";
     private string _activeAppTitle = "Workspace Module";
     private bool _isWorkspaceRootTabPass;
+
+    private int _designModeDepth;
+    private int _freeformCanvasParentDepth;
+    private string _activeDesignSelectEndpoint = string.Empty;
+    private bool IsInDesignMode => _designModeDepth > 0;
+
+    // Set when this renderer instance lives inside SduiLiveDesignerWindow
+    public SduiLiveDesignerWindow? ActiveDesignerWindow { get; set; }
 
     public event Action<string, Bitmap>? OnOperatorAvatarUpdated;
 
@@ -86,17 +95,18 @@ public sealed class SduiRenderer
             reg.FloatingWindow?.CloseForWorkspaceTeardown();
             reg.FloatingWindow = null;
         }
+        foreach (SduiLiveDesignerWindow win in _liveDesignerWindows.Values.ToList())
+        {
+            win.CloseForTeardown();
+        }
+        _liveDesignerWindows.Clear();
     }
 
     public void RestoreSavedFloatingTabsForActiveApp()
     {
         foreach (FloatingTabRegistration reg in _floatingTabs.ToList())
         {
-            if (reg.FloatingWindow != null)
-            {
-                continue;
-            }
-
+            if (reg.FloatingWindow != null) continue;
             if (_layoutStore.TryResolveAutoRestorePlacement(_ownerWindow, reg.AppId, reg.TabKey, out SavedTabWindowPlacement saved))
             {
                 UndockTabIntoFloatingWindow(reg, saved);
@@ -108,7 +118,11 @@ public sealed class SduiRenderer
     {
         _refreshTargets.Clear();
         _floatingTabs.Clear();
+        _liveDesignerWindows.Clear();
         _isWorkspaceRootTabPass = false;
+        _designModeDepth = 0;
+        _freeformCanvasParentDepth = 0;
+        _activeDesignSelectEndpoint = string.Empty;
     }
 
     public async Task RefreshAllComponentsAsync()
@@ -121,10 +135,13 @@ public sealed class SduiRenderer
 
     private Window ResolveHostWindow(Control? sourceControl) =>
         (sourceControl != null ? TopLevel.GetTopLevel(sourceControl) as Window : null) ?? _ownerWindow;
+
+    private MainWindow? ResolveMainOwnerWindow() =>
+        _ownerWindow as MainWindow ?? (_ownerWindow is SduiStandaloneAppWindow sw ? sw.MainOwner : null);
     // [LANDMARK END: SECTION_SDUI_RENDERER_HEADER_AND_STATE]
 
     // ==========================================================================
-    // RECURSIVE MASTER DISPATCHER (ALL 24 SDUI PRIMITIVES + ACCORDION SECTION)
+    // RECURSIVE MASTER DISPATCHER (24 PRIMITIVES + PUBLISHER FREEFORM CANVAS)
     // ==========================================================================
     public Control RenderComponent(JsonElement node)
     {
@@ -138,72 +155,594 @@ public sealed class SduiRenderer
             ? p
             : default;
 
-        CtsDiagnostics.Trace("CTS-SDUI-RENDER", $"Building primitive '{type}'");
+        bool wasInDesignMode = IsInDesignMode;
+        bool nodeEnablesDesign = GetBool(node, "design_mode", false);
+        bool parentIsFreeform = _freeformCanvasParentDepth > 0;
+        string prevSelectEndpoint = _activeDesignSelectEndpoint;
+        string nodeSelectEndpoint = GetStr(node, "design_select_action", GetStr(props, "design_select_action"));
 
-        return type switch
+        if (nodeEnablesDesign) _designModeDepth++;
+        if (!string.IsNullOrWhiteSpace(nodeSelectEndpoint)) _activeDesignSelectEndpoint = nodeSelectEndpoint.Trim();
+
+        // Child widgets inside a Freeform Canvas container do not inherit parentIsFreeform into THEIR inner children
+        int savedFreeformDepth = _freeformCanvasParentDepth;
+        _freeformCanvasParentDepth = 0;
+
+        HashSet<string>? preDesignRefreshKeys = (!wasInDesignMode && IsInDesignMode)
+            ? new HashSet<string>(_refreshTargets.Keys, StringComparer.OrdinalIgnoreCase)
+            : null;
+
+        try
         {
-            // Group 1: Layout & Containers (7)
-            "StackPanel"       => BuildStackPanel(node, props),
-            "GridPanel"        => BuildGridPanel(node, props),
-            "SplitView"        => BuildSplitView(node, props),
-            "Card"             => BuildCard(node, props),
-            "TabControl"       => BuildTabControl(node),
-            "TabPanel"         => BuildTabPanel(node, props),
-            "Accordion"        => BuildAccordion(node),
-            "AccordionSection" => BuildAccordionSection(node, props),
-
-            // Group 2: Data Display & Telemetry (8)
-            "TextBlock"        => BuildTextBlock(props),
-            "AlertBanner"      => BuildAlertBanner(props),
-            "StatCard"         => BuildStatCard(props),
-            "DataGrid"         => BuildDataGrid(props),
-            "KeyValueList"     => BuildKeyValueList(props),
-            "TreeView"         => BuildTreeView(props),
-            "TimelineFeed"     => BuildTimelineFeed(props),
-            "ChartWidget"      => BuildChartWidget(props),
-
-            // Group 3: Forms & Triggers (5)
-            "ActionForm"       => BuildActionForm(props, parentModal: null),
-            "Button"           => BuildButton(props),
-            "ModalButton"      => BuildModalButton(props),
-            "ConfirmButton"    => BuildConfirmButton(props),
-            "SearchFilterBar"  => BuildSearchFilterBar(props),
-
-            // Group 4: Media, Docs, Shell & 2-QR Pairing (4)
-            "MediaStreamTile"  => BuildMediaStreamTile(props),
-            "DocumentViewer"   => BuildDocumentViewer(props),
-            "TerminalSession"  => BuildTerminalSession(props),
-            "QrCodeDisplay"    => BuildQrCodeDisplay(props),
-
-            _ => new Border
+            Control rendered = type switch
             {
-                Background = Brush.Parse("#1e293b"),
-                BorderBrush = Brush.Parse("#f59e0b"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(12),
-                Child = new TextBlock
+                "StackPanel"       => BuildStackPanel(node, props),
+                "GridPanel"        => BuildGridPanel(node, props),
+                "SplitView"        => BuildSplitView(node, props),
+                "Card"             => BuildCard(node, props),
+                "TabControl"       => BuildTabControl(node),
+                "TabPanel"         => BuildTabPanel(node, props),
+                "Accordion"        => BuildAccordion(node),
+                "AccordionSection" => BuildAccordionSection(node, props),
+
+                "TextBlock"        => BuildTextBlock(props),
+                "AlertBanner"      => BuildAlertBanner(props),
+                "StatCard"         => BuildStatCard(props),
+                "DataGrid"         => BuildDataGrid(props),
+                "KeyValueList"     => BuildKeyValueList(props),
+                "TreeView"         => BuildTreeView(props),
+                "TimelineFeed"     => BuildTimelineFeed(props),
+                "ChartWidget"      => BuildChartWidget(props),
+
+                "ActionForm"       => BuildActionForm(props, parentModal: null),
+                "Button"           => BuildButton(props),
+                "ModalButton"      => BuildModalButton(props),
+                "ConfirmButton"    => BuildConfirmButton(props),
+                "SearchFilterBar"  => BuildSearchFilterBar(props),
+
+                "MediaStreamTile"  => BuildMediaStreamTile(props),
+                "DocumentViewer"   => BuildDocumentViewer(props),
+                "TerminalSession"  => BuildTerminalSession(props),
+                "QrCodeDisplay"    => BuildQrCodeDisplay(props),
+
+                _ => new Border
                 {
-                    Text = $"Unrecognised SDUI component type: '{type}'",
-                    Foreground = Brush.Parse("#f59e0b")
+                    Background = Brush.Parse("#1e293b"),
+                    BorderBrush = Brush.Parse("#f59e0b"),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(12),
+                    Child = new TextBlock
+                    {
+                        Text = $"Unrecognised SDUI component type: '{type}'",
+                        Foreground = Brush.Parse("#f59e0b")
+                    }
+                }
+            };
+
+            if (rendered is not TabItem)
+            {
+                rendered = ApplyUniversalLayoutBox(rendered, props, applyCanvasCoords: !IsInDesignMode && parentIsFreeform);
+            }
+
+            if (!IsInDesignMode)
+            {
+                return rendered;
+            }
+
+            string nodeId = GetStr(node, "node_id", GetStr(props, "id"));
+            if (string.IsNullOrWhiteSpace(nodeId))
+            {
+                return rendered;
+            }
+
+            bool isSelected = GetBool(node, "design_selected", false);
+            string designLabel = GetStr(node, "design_label", $"{type} • {nodeId}");
+
+            if (rendered is TabItem tabItem)
+            {
+                tabItem.Tag = nodeId;
+                DecorateTabItemForDesignMode(tabItem, nodeId, designLabel, isSelected, _activeDesignSelectEndpoint);
+                return tabItem;
+            }
+
+            // [LANDMARK START: SECTION_DESIGNER_SKIP_ROOT_TABCONTROL_WRAP]
+            if (ActiveDesignerWindow != null)
+            {
+                // Keep TabControl tab bars and synthetic freeform canvas roots unwrapped
+                // so tab-switching clicks and empty-canvas clicks are never intercepted.
+                if (type.Equals("TabControl", StringComparison.OrdinalIgnoreCase) ||
+                    GetStr(props, "layout_mode").Equals("canvas", StringComparison.OrdinalIgnoreCase))
+                {
+                    return rendered;
+                }
+                return ActiveDesignerWindow.WrapNodeForPublisher(
+                    rendered, type, nodeId, designLabel, isSelected, parentIsFreeform, props);
+            }
+            // [LANDMARK END: SECTION_DESIGNER_SKIP_ROOT_TABCONTROL_WRAP]
+
+            return rendered;
+        }
+        finally
+        {
+            _freeformCanvasParentDepth = savedFreeformDepth;
+            if (preDesignRefreshKeys != null)
+            {
+                foreach (string key in _refreshTargets.Keys.Where(k => !preDesignRefreshKeys.Contains(k)).ToList())
+                {
+                    _refreshTargets.Remove(key);
                 }
             }
-        };
+            if (nodeEnablesDesign) _designModeDepth = Math.Max(0, _designModeDepth - 1);
+            _activeDesignSelectEndpoint = prevSelectEndpoint;
+        }
+    }
+
+    private static Control ApplyUniversalLayoutBox(Control ctrl, JsonElement props, bool applyCanvasCoords)
+    {
+        if (props.ValueKind != JsonValueKind.Object)
+        {
+            return ctrl;
+        }
+
+        string hAlign = GetStr(props, "layout_h_align");
+        if (!string.IsNullOrWhiteSpace(hAlign))
+        {
+            ctrl.HorizontalAlignment = hAlign.Trim().ToLowerInvariant() switch
+            {
+                "left"   => HorizontalAlignment.Left,
+                "center" => HorizontalAlignment.Center,
+                "centre" => HorizontalAlignment.Center,
+                "right"  => HorizontalAlignment.Right,
+                _        => HorizontalAlignment.Stretch
+            };
+        }
+
+        string vAlign = GetStr(props, "layout_v_align");
+        if (!string.IsNullOrWhiteSpace(vAlign))
+        {
+            ctrl.VerticalAlignment = vAlign.Trim().ToLowerInvariant() switch
+            {
+                "top"    => VerticalAlignment.Top,
+                "center" => VerticalAlignment.Center,
+                "centre" => VerticalAlignment.Center,
+                "bottom" => VerticalAlignment.Bottom,
+                _        => VerticalAlignment.Stretch
+            };
+        }
+
+        int w = GetInt(props, "layout_width", 0);
+        if (w > 0)
+        {
+            ctrl.Width = w;
+            if (!applyCanvasCoords && string.IsNullOrWhiteSpace(hAlign))
+            {
+                 ctrl.HorizontalAlignment = HorizontalAlignment.Left;
+            }
+        }
+        int minW = GetInt(props, "layout_min_width", 0);
+        if (minW > 0) ctrl.MinWidth = minW;
+        int maxW = GetInt(props, "layout_max_width", 0);
+        if (maxW > 0) ctrl.MaxWidth = maxW;
+
+        int h = GetInt(props, "layout_height", 0);
+        if (h > 0) ctrl.Height = h;
+        int minH = GetInt(props, "layout_min_height", 0);
+        if (minH > 0) ctrl.MinHeight = minH;
+        int maxH = GetInt(props, "layout_max_height", 0);
+        if (maxH > 0) ctrl.MaxHeight = maxH;
+
+        string marginRaw = GetStr(props, "layout_margin");
+        if (TryParseThickness(marginRaw, out Thickness parsedMargin))
+        {
+            ctrl.Margin = parsedMargin;
+        }
+
+        string paddingRaw = GetStr(props, "layout_padding");
+        if (TryParseThickness(paddingRaw, out Thickness parsedPadding))
+        {
+            if (ctrl is Border b) b.Padding = parsedPadding;
+            else if (ctrl is Decorator dec) dec.Padding = parsedPadding;
+            else if (ctrl is TemplatedControl tc) tc.Padding = parsedPadding;
+            else
+            {
+                ctrl = new Border
+                {
+                    Padding = parsedPadding,
+                    HorizontalAlignment = ctrl.HorizontalAlignment,
+                    VerticalAlignment = ctrl.VerticalAlignment,
+                    Child = ctrl
+                };
+            }
+        }
+
+        if (applyCanvasCoords)
+        {
+            Canvas.SetLeft(ctrl, Math.Max(0, GetInt(props, "layout_x", 16)));
+            Canvas.SetTop(ctrl, Math.Max(0, GetInt(props, "layout_y", 16)));
+            ctrl.ZIndex = Math.Clamp(GetInt(props, "layout_z", 1), 1, 400);
+        }
+
+        return ctrl;
+    }
+
+    private static bool TryParseThickness(string raw, out Thickness thickness)
+    {
+        thickness = default;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+
+        string[] parts = raw.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 1 &&
+            double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double u) &&
+            u is >= -200 and <= 400)
+        {
+            thickness = new Thickness(u);
+            return true;
+        }
+        if (parts.Length == 2 &&
+            double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double hv) &&
+            double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double vv))
+        {
+            thickness = new Thickness(hv, vv);
+            return true;
+        }
+        if (parts.Length == 4 &&
+            double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double l) &&
+            double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double t) &&
+            double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out double r) &&
+            double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double b))
+        {
+            thickness = new Thickness(l, t, r, b);
+            return true;
+        }
+        return false;
     }
 
     // ==========================================================================
-    // GROUP 1: LAYOUT & STRUCTURAL CONTAINERS
+    // [LANDMARK START: SECTION_SAFE_TABITEM_DESIGN_DECORATOR]
+    // Detaches hdrCtrl from TabItem BEFORE reparenting into Border so Avalonia 11
+    // never throws InvalidOperationException ("already has a visual/logical parent").
+    // ==========================================================================
+    private void DecorateTabItemForDesignMode(
+        TabItem tabItem,
+        string nodeId,
+        string designLabel,
+        bool isSelected,
+        string selectEndpoint)
+    {
+        if (tabItem.Header is Control hdrCtrl)
+        {
+            // CRITICAL: Clear logical parent on TabItem before assigning hdrCtrl to Border.Child
+            tabItem.Header = null;
+
+            var hdrHitBox = new Border
+            {
+                Background = Brushes.Transparent,
+                BorderBrush = isSelected ? Brush.Parse("#d4af37") : Brushes.Transparent,
+                BorderThickness = new Thickness(0, 0, 0, isSelected ? 2 : 0),
+                Padding = new Thickness(4, 2),
+                Child = hdrCtrl
+            };
+            ToolTip.SetTip(hdrHitBox, $"Switch & edit tab: {designLabel}");
+
+            hdrHitBox.AddHandler(
+                InputElement.PointerPressedEvent,
+                async (_, e) =>
+                {
+                    try
+                    {
+                        if (e.GetCurrentPoint(hdrHitBox).Properties.IsLeftButtonPressed &&
+                            !string.IsNullOrWhiteSpace(selectEndpoint))
+                        {
+                            await _api.PostJsonAsync(selectEndpoint, new { node_id = nodeId, component_type = "TabPanel" });
+                            await RefreshAllComponentsAsync();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        CtsDiagnostics.Warn("CTS-SDUI-TAB", $"Tab selection sync warning: {ex.Message}");
+                    }
+                },
+                RoutingStrategies.Bubble,
+                handledEventsToo: true);
+
+            tabItem.Header = hdrHitBox;
+        }
+    }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_SAFE_TABITEM_DESIGN_DECORATOR]
+    // ==========================================================================
+
+    // --------------------------------------------------------------------------
+    // DYNAMIC SDUI SLOT + STANDALONE PUBLISHER LIVE DESIGNER WINDOW LAUNCHER
+    // --------------------------------------------------------------------------
+    private void AttachDynamicSduiSlotIfPresent(
+        JsonElement props,
+        Panel targetContainer,
+        Orientation slotOrientation = Orientation.Vertical,
+        int slotSpacing = 10)
+    {
+        string sourceEndpoint = GetStr(props, "source_endpoint");
+        if (string.IsNullOrWhiteSpace(sourceEndpoint))
+        {
+            return;
+        }
+
+        string slotId = GetStr(props, "id", Guid.NewGuid().ToString("N"));
+        bool silent = GetStr(props, "behaviour") == "api_call_silent";
+        bool launchPublisherWindow = GetBool(props, "popout_window", false);
+
+        var dynamicSlot = new StackPanel
+        {
+            Orientation = slotOrientation,
+            Spacing = slotSpacing
+        };
+        targetContainer.Children.Add(dynamicSlot);
+
+        JsonElement? latestEnvelope = null;
+
+        // [LANDMARK START: SECTION_SAFE_OPEN_PUBLISHER_WINDOW]
+        void OpenOrUpdatePublisherWindow(JsonElement envelope)
+        {
+            try
+            {
+                string title = GetStr(envelope, "canvas_target_title", "Selected Layout");
+                if (!_liveDesignerWindows.TryGetValue(slotId, out SduiLiveDesignerWindow? designerWin))
+                {
+                    designerWin = new SduiLiveDesignerWindow(
+                        _ownerWindow,
+                        ResolveMainOwnerWindow(),
+                        _api,
+                        title,
+                        RefreshAllComponentsAsync,
+                        () => _liveDesignerWindows.Remove(slotId));
+
+                    _liveDesignerWindows[slotId] = designerWin;
+                }
+
+                designerWin.RenderEnvelope(envelope);
+                if (!designerWin.IsVisible)
+                {
+                    designerWin.Show();
+                }
+            }
+            catch (Exception ex)
+            {
+                CtsDiagnostics.Error("CTS-SDUI-DESIGNER", $"Failed opening Live Designer Window: {ex.Message}");
+            }
+        }
+        // [LANDMARK END: SECTION_SAFE_OPEN_PUBLISHER_WINDOW]
+
+        Border BuildStudioLauncherBanner(string loadedTitle, bool hasDoc)
+        {
+            var openWinBtn = new Button
+            {
+                Content = hasDoc
+                    ? $"⧉ Focus / Re-Open Live Designer Window ({loadedTitle})"
+                    : "1. Click 'Open Layout...' Above to Launch Live Designer Window",
+                IsEnabled = hasDoc,
+                Background = Brush.Parse(hasDoc ? "#007b5f" : "#334155"),
+                Foreground = Brushes.White,
+                FontWeight = FontWeight.Bold,
+                Padding = new Thickness(16, 10),
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+            openWinBtn.Click += (_, _) =>
+            {
+                if (latestEnvelope.HasValue)
+                {
+                    OpenOrUpdatePublisherWindow(latestEnvelope.Value);
+                    if (_liveDesignerWindows.TryGetValue(slotId, out SduiLiveDesignerWindow? w))
+                    {
+                        w.Activate();
+                    }
+                }
+            };
+
+            return new Border
+            {
+                Background = Brush.Parse("#0f172a"),
+                BorderBrush = Brush.Parse(hasDoc ? "#d4af37" : "#334155"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(20),
+                Child = new StackPanel
+                {
+                    Spacing = 10,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Children =
+                    {
+                        new TextBlock
+                        {
+                            Text = hasDoc
+                                ? $"Editing in Separate Live Window: {loadedTitle}"
+                                : "No Layout Currently Loaded",
+                            FontSize = 15,
+                            FontWeight = FontWeight.Bold,
+                            Foreground = Brush.Parse("#d4af37"),
+                            TextAlignment = TextAlignment.Center
+                        },
+                        new TextBlock
+                        {
+                            Text = "Drag, drop, and resize elements with your mouse directly inside the Live Layout Designer Window. Use the Property Inspector on the right to edit text labels, endpoints, or form/grid schemas.",
+                            FontSize = 12,
+                            Foreground = Brush.Parse("#94a3b8"),
+                            TextAlignment = TextAlignment.Center,
+                            TextWrapping = TextWrapping.Wrap
+                        },
+                        openWinBtn
+                    }
+                }
+            };
+        }
+
+        async Task ReloadSlotAsync(string? _)
+        {
+            GatewayApiResult res = await _api.GetAsync(sourceEndpoint, silent);
+            if (!res.IsSuccess || string.IsNullOrWhiteSpace(res.BodyText))
+            {
+                return;
+            }
+
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(res.BodyText);
+                JsonElement clonedEnvelope = doc.RootElement.Clone();
+
+                if (launchPublisherWindow)
+                {
+                    bool hasDoc = GetBool(clonedEnvelope, "has_document", false) ||
+                                  (clonedEnvelope.TryGetProperty("layout", out JsonElement lEl) && GetBool(lEl, "design_mode", false));
+                    string title = GetStr(clonedEnvelope, "canvas_target_title", "SDUI Layout");
+
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        latestEnvelope = clonedEnvelope;
+                        dynamicSlot.Children.Clear();
+                        dynamicSlot.Children.Add(BuildStudioLauncherBanner(title, hasDoc));
+
+                        if (hasDoc)
+                        {
+                            OpenOrUpdatePublisherWindow(clonedEnvelope);
+                        }
+                    });
+                    return;
+                }
+
+                JsonElement root = clonedEnvelope;
+                if (root.ValueKind == JsonValueKind.Object &&
+                    root.TryGetProperty("layout", out JsonElement innerLayout) &&
+                    innerLayout.ValueKind == JsonValueKind.Object)
+                {
+                    root = innerLayout;
+                }
+
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    dynamicSlot.Children.Clear();
+                    if (root.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (JsonElement item in root.EnumerateArray())
+                        {
+                            dynamicSlot.Children.Add(RenderComponent(item));
+                        }
+                    }
+                    else if (root.ValueKind == JsonValueKind.Object)
+                    {
+                        dynamicSlot.Children.Add(RenderComponent(root));
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                CtsDiagnostics.Warn("CTS-SDUI-SLOT", $"Failed rendering dynamic SDUI slot '{slotId}': {ex.Message}");
+            }
+        }
+
+        if (!IsInDesignMode)
+        {
+            _refreshTargets[slotId] = ReloadSlotAsync;
+        }
+
+        bool initialLoadDone = false;
+        dynamicSlot.Loaded += async (_, _) =>
+        {
+            if (initialLoadDone) return;
+            initialLoadDone = true;
+            await ReloadSlotAsync(null);
+        };
+    }
+
+    // --------------------------------------------------------------------------
+    // PUBLISHER 2D FREEFORM CANVAS CONTAINER (PRODUCTION + LIVE DESIGNER)
+    // Renders children at exact (layout_x, layout_y, layout_width, layout_height)
+    // --------------------------------------------------------------------------
+    private Control BuildFreeformCanvasContainer(JsonElement node, JsonElement props)
+    {
+        int minHeight = Math.Clamp(GetInt(props, "canvas_min_height", 820), 240, 6000);
+        int minWidth = Math.Clamp(GetInt(props, "canvas_min_width", 1180), 480, 4000);
+
+        var canvas = new Canvas
+        {
+            MinHeight = minHeight,
+            MinWidth = minWidth,
+            Background = Brushes.Transparent,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+
+        // Subtle Publisher snap-grid background dots ONLY inside the Live Designer Window
+        if (IsInDesignMode && ActiveDesignerWindow is { ShowWireframes: true })
+        {
+            for (int gx = 0; gx <= 1600; gx += 32)
+            {
+                canvas.Children.Add(new Line
+                {
+                    StartPoint = new Point(gx, 0),
+                    EndPoint = new Point(gx, minHeight),
+                    Stroke = Brush.Parse("#16334155"),
+                    StrokeThickness = 1,
+                    IsHitTestVisible = false
+                });
+            }
+            for (int gy = 0; gy <= minHeight; gy += 32)
+            {
+                canvas.Children.Add(new Line
+                {
+                    StartPoint = new Point(0, gy),
+                    EndPoint = new Point(1600, gy),
+                    Stroke = Brush.Parse("#16334155"),
+                    StrokeThickness = 1,
+                    IsHitTestVisible = false
+                });
+            }
+        }
+
+        double maxBottom = minHeight;
+        foreach (JsonElement child in EnumerateChildren(node))
+        {
+            _freeformCanvasParentDepth++;
+            Control builtChild;
+            try
+            {
+                builtChild = RenderComponent(child);
+            }
+            finally
+            {
+                _freeformCanvasParentDepth = Math.Max(0, _freeformCanvasParentDepth - 1);
+            }
+
+            double cy = Canvas.GetTop(builtChild);
+            double ch = !double.IsNaN(builtChild.Height) ? builtChild.Height : 120;
+            if (!double.IsNaN(cy) && cy + ch + 32 > maxBottom)
+            {
+                maxBottom = cy + ch + 32;
+            }
+            canvas.Children.Add(builtChild);
+        }
+
+        canvas.MinHeight = maxBottom;
+        return canvas;
+    }
+
+    // ==========================================================================
+    // GROUP 1: LAYOUT & PROPORTIONAL SPATIAL CONTAINERS
     // ==========================================================================
     private Control BuildStackPanel(JsonElement node, JsonElement props)
     {
-        string orientation = GetStr(props, "orientation", "vertical");
+        if (GetStr(props, "layout_mode").Equals("canvas", StringComparison.OrdinalIgnoreCase))
+        {
+            return BuildFreeformCanvasContainer(node, props);
+        }
+
+        string orientationStr = GetStr(props, "orientation", "vertical");
+        Orientation orient = orientationStr.Equals("horizontal", StringComparison.OrdinalIgnoreCase)
+            ? Orientation.Horizontal
+            : Orientation.Vertical;
         int spacing = GetInt(props, "spacing", 12);
 
         var stack = new StackPanel
         {
-            Orientation = orientation.Equals("horizontal", StringComparison.OrdinalIgnoreCase)
-                ? Orientation.Horizontal
-                : Orientation.Vertical,
+            Orientation = orient,
             Spacing = spacing
         };
 
@@ -211,37 +750,140 @@ public sealed class SduiRenderer
         {
             stack.Children.Add(RenderComponent(child));
         }
+
+        AttachDynamicSduiSlotIfPresent(props, stack, orient, spacing);
         return stack;
     }
 
     private Control BuildGridPanel(JsonElement node, JsonElement props)
     {
         int cols = Math.Clamp(GetInt(props, "columns", 2), 1, 12);
-        int gap = Math.Clamp(GetInt(props, "gap", 12), 0, 48);
+        int gap = Math.Clamp(GetInt(props, "gap", 12), 0, 64);
         double halfGap = gap / 2.0;
+        string colWidthsSpec = GetStr(props, "col_widths");
 
-        var uniform = new UniformGrid
-        {
-            Columns = cols,
-            Margin = new Thickness(-halfGap)
-        };
+        var grid = new Grid { Margin = new Thickness(-halfGap) };
 
-        foreach (JsonElement child in EnumerateChildren(node))
+        string[] colTokens = string.IsNullOrWhiteSpace(colWidthsSpec)
+            ? Array.Empty<string>()
+            : colWidthsSpec.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+
+        for (int c = 0; c < cols; c++)
         {
-            var cell = new Border
-            {
-                Margin = new Thickness(halfGap),
-                Child = RenderComponent(child)
-            };
-            uniform.Children.Add(cell);
+            grid.ColumnDefinitions.Add(c < colTokens.Length
+                ? ParseGridColumnSpec(colTokens[c])
+                : new ColumnDefinition(1, GridUnitType.Star));
         }
-        return uniform;
+
+        List<JsonElement> children = EnumerateChildren(node).ToList();
+        var placements = new List<(Control Cell, int Row, int Col, int RowSpan, int ColSpan)>();
+        var occupied = new HashSet<(int R, int C)>();
+        int autoRow = 0;
+        int autoCol = 0;
+        int maxRowIndex = 0;
+
+        foreach (JsonElement child in children)
+        {
+            JsonElement cProps = child.TryGetProperty("properties", out JsonElement cp) && cp.ValueKind == JsonValueKind.Object
+                ? cp
+                : default;
+
+            int colSpan = Math.Clamp(GetInt(cProps, "layout_col_span", 1), 1, cols);
+            int rowSpan = Math.Clamp(GetInt(cProps, "layout_row_span", 1), 1, 12);
+            int explicitCol = GetInt(cProps, "layout_grid_col", -1);
+            int explicitRow = GetInt(cProps, "layout_grid_row", -1);
+
+            int targetRow;
+            int targetCol;
+
+            if (explicitCol >= 0 && explicitRow >= 0)
+            {
+                targetCol = Math.Clamp(explicitCol, 0, cols - 1);
+                colSpan = Math.Min(colSpan, cols - targetCol);
+                targetRow = Math.Max(0, explicitRow);
+            }
+            else
+            {
+                while (true)
+                {
+                    if (autoCol + colSpan > cols)
+                    {
+                        autoRow++;
+                        autoCol = 0;
+                    }
+                    bool collision = false;
+                    for (int dc = 0; dc < colSpan; dc++)
+                    {
+                        if (occupied.Contains((autoRow, autoCol + dc)))
+                        {
+                            collision = true;
+                            break;
+                        }
+                    }
+                    if (!collision)
+                    {
+                        targetRow = autoRow;
+                        targetCol = autoCol;
+                        autoCol += colSpan;
+                        if (autoCol >= cols)
+                        {
+                            autoRow++;
+                            autoCol = 0;
+                        }
+                        break;
+                    }
+                    autoCol++;
+                }
+            }
+
+            for (int dr = 0; dr < rowSpan; dr++)
+                for (int dc = 0; dc < colSpan; dc++)
+                    occupied.Add((targetRow + dr, targetCol + dc));
+
+            maxRowIndex = Math.Max(maxRowIndex, targetRow + rowSpan - 1);
+            placements.Add((new Border { Margin = new Thickness(halfGap), Child = RenderComponent(child) },
+                targetRow, targetCol, rowSpan, colSpan));
+        }
+
+        for (int r = 0; r <= maxRowIndex; r++)
+        {
+            grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
+        }
+
+        foreach (var (cell, r, c, rs, cs) in placements)
+        {
+            Grid.SetRow(cell, r);
+            Grid.SetColumn(cell, c);
+            if (rs > 1) Grid.SetRowSpan(cell, rs);
+            if (cs > 1) Grid.SetColumnSpan(cell, cs);
+            grid.Children.Add(cell);
+        }
+
+        return grid;
+    }
+
+    private static ColumnDefinition ParseGridColumnSpec(string spec)
+    {
+        string s = spec.Trim().ToLowerInvariant();
+        if (s == "auto") return new ColumnDefinition(GridLength.Auto);
+        if (s == "*") return new ColumnDefinition(1.0, GridUnitType.Star);
+        if (s.EndsWith('*'))
+        {
+            string factorStr = s[..^1].Trim();
+            return double.TryParse(factorStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double star) && star is > 0.05 and <= 20.0
+                ? new ColumnDefinition(star, GridUnitType.Star)
+                : new ColumnDefinition(1.0, GridUnitType.Star);
+        }
+        if (s.EndsWith("px", StringComparison.Ordinal)) s = s[..^2].Trim();
+        return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double px) && px is >= 24.0 and <= 3000.0
+            ? new ColumnDefinition(px, GridUnitType.Pixel)
+            : new ColumnDefinition(1.0, GridUnitType.Star);
     }
 
     private Control BuildSplitView(JsonElement node, JsonElement props)
     {
-        double ratio = GetDouble(props, "master_ratio", 0.35);
-        ratio = Math.Clamp(ratio, 0.15, 0.85);
+        double ratio = Math.Clamp(GetDouble(props, "master_ratio", 0.35), 0.15, 0.85);
+        string splitNodeId = GetStr(node, "node_id");
 
         List<JsonElement> kids = EnumerateChildren(node).ToList();
         var grid = new Grid();
@@ -258,12 +900,30 @@ public sealed class SduiRenderer
 
         var splitter = new GridSplitter
         {
-            Background = Brush.Parse("#334155"),
-            ResizeDirection = GridResizeDirection.Columns,
-            HorizontalAlignment = HorizontalAlignment.Stretch
+             Background = Brush.Parse(IsInDesignMode ? "#06b6d4" : "#334155"),
+             ResizeDirection = GridResizeDirection.Columns,
+             HorizontalAlignment = HorizontalAlignment.Stretch
         };
         Grid.SetColumn(splitter, 1);
         grid.Children.Add(splitter);
+
+        if (IsInDesignMode && ActiveDesignerWindow != null && !string.IsNullOrEmpty(splitNodeId))
+        {
+            SduiLiveDesignerWindow capturedDesigner = ActiveDesignerWindow;
+            splitter.AddHandler(
+                InputElement.PointerReleasedEvent,
+                async (_, _) =>
+                {
+                    double total = grid.Bounds.Width - 8.0;
+                    if (total > 80.0)
+                    {
+                        double newRatio = grid.ColumnDefinitions[0].ActualWidth / total;
+                        await capturedDesigner.CommitSplitViewRatioAsync(splitNodeId, newRatio);
+                    }
+                },
+                RoutingStrategies.Bubble,
+                handledEventsToo: true);
+        }
 
         if (kids.Count >= 2)
         {
@@ -302,10 +962,19 @@ public sealed class SduiRenderer
             });
         }
 
-        foreach (JsonElement child in EnumerateChildren(node))
+        if (GetStr(props, "layout_mode").Equals("canvas", StringComparison.OrdinalIgnoreCase))
         {
-            inner.Children.Add(RenderComponent(child));
+            inner.Children.Add(BuildFreeformCanvasContainer(node, props));
         }
+        else
+        {
+            foreach (JsonElement child in EnumerateChildren(node))
+            {
+                inner.Children.Add(RenderComponent(child));
+            }
+        }
+
+        AttachDynamicSduiSlotIfPresent(props, inner);
 
         return new Border
         {
@@ -337,9 +1006,23 @@ public sealed class SduiRenderer
 
         if (!allowTearOff)
         {
+            Control? activeDesignTab = null;
             foreach (JsonElement child in EnumerateChildren(node))
             {
-                tabs.Items.Add(RenderComponent(child));
+                Control tabCtrl = RenderComponent(child);
+                tabs.Items.Add(tabCtrl);
+                if (GetBool(child, "design_active_tab", false) || GetBool(child, "design_selected", false))
+                {
+                    activeDesignTab = tabCtrl;
+                }
+            }
+            if (activeDesignTab != null)
+            {
+                tabs.SelectedItem = activeDesignTab;
+            }
+            else if (tabs.Items.Count > 0)
+            {
+                tabs.SelectedIndex = 0;
             }
             return tabs;
         }
@@ -592,7 +1275,7 @@ public sealed class SduiRenderer
         bool tearOffThresholdCrossed = false;
         Point pressPosInOwner = default;
 
-        tabItem.AddHandler(
+        headerGrip.AddHandler(
             InputElement.PointerPressedEvent,
             (_, e) =>
             {
@@ -852,7 +1535,8 @@ public sealed class SduiRenderer
         string action = GetStr(props, "action");
         string valKey = GetStr(props, "value_key", "value");
         string trendKey = GetStr(props, "trend_key");
-        bool silent = GetStr(props, "behaviour") == "api_call_silent";
+        bool silent = GetStr(props, "behaviour") == "api_call_silent" || IsInDesignMode;
+        bool inDesignCanvas = IsInDesignMode;
 
         var valText = new TextBlock
         {
@@ -895,7 +1579,10 @@ public sealed class SduiRenderer
             catch { }
         }
 
-        _refreshTargets[id] = LoadStatAsync;
+        if (!inDesignCanvas)
+        {
+            _refreshTargets[id] = LoadStatAsync;
+        }
 
         var stack = new StackPanel { Spacing = 6 };
         stack.Children.Add(new TextBlock
@@ -921,18 +1608,45 @@ public sealed class SduiRenderer
         return border;
     }
 
+    private static DataGridLength ParseDataGridColumnWidth(string widthSpec)
+    {
+        if (string.IsNullOrWhiteSpace(widthSpec)) return DataGridLength.Auto;
+        string s = widthSpec.Trim().ToLowerInvariant();
+        if (s is "auto" or "*") return new DataGridLength(1.0, DataGridLengthUnitType.Star);
+        if (s == "fit") return DataGridLength.Auto;
+        if (s.EndsWith('*'))
+        {
+            string starPart = s[..^1].Trim();
+            return double.TryParse(starPart, NumberStyles.Float, CultureInfo.InvariantCulture, out double star) && star is > 0.05 and <= 20.0
+                ? new DataGridLength(star, DataGridLengthUnitType.Star)
+                : new DataGridLength(1.0, DataGridLengthUnitType.Star);
+        }
+        if (s.EndsWith("px", StringComparison.Ordinal)) s = s[..^2].Trim();
+        return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double px) && px is >= 32.0 and <= 2400.0
+            ? new DataGridLength(px, DataGridLengthUnitType.Pixel)
+            : DataGridLength.Auto;
+    }
+
     private Control BuildDataGrid(JsonElement props)
     {
         string gridId = GetStr(props, "id", Guid.NewGuid().ToString("N"));
         string actionUrl = GetStr(props, "action");
         string rowKey = GetStr(props, "row_key", "id");
-        bool silent = GetStr(props, "behaviour") == "api_call_silent";
+        bool inDesignCanvas = IsInDesignMode;
+        bool silent = GetStr(props, "behaviour") == "api_call_silent" || inDesignCanvas;
         bool searchable = GetBool(props, "searchable", true);
 
-        var wrapper = new StackPanel { Spacing = 8 };
+        int explicitH = GetInt(props, "layout_height", 0);
+        int customMinH = GetInt(props, "layout_min_height", explicitH > 0 ? 80 : 240);
+        int customMaxH = GetInt(props, "layout_max_height", explicitH > 0 ? 4000 : 540);
 
-        // Top toolbar: inline search box + manual refresh button
-        var toolbar = new Grid { ColumnDefinitions = new ColumnDefinitions("*, Auto") };
+        var wrapper = new DockPanel { LastChildFill = true };
+
+        var toolbar = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*, Auto"),
+            Margin = new Thickness(0, 0, 0, 8)
+        };
         var filterBox = new TextBox
         {
             PlaceholderText = "Filter rows...",
@@ -954,6 +1668,7 @@ public sealed class SduiRenderer
         Grid.SetColumn(refreshBtn, 1);
         toolbar.Children.Add(filterBox);
         toolbar.Children.Add(refreshBtn);
+        DockPanel.SetDock(toolbar, Dock.Top);
         wrapper.Children.Add(toolbar);
 
         var grid = new DataGrid
@@ -961,8 +1676,8 @@ public sealed class SduiRenderer
             AutoGenerateColumns = false,
             IsReadOnly = true,
             HeadersVisibility = DataGridHeadersVisibility.Column,
-            MinHeight = 280,
-            MaxHeight = 520,
+            MinHeight = Math.Max(80, customMinH),
+            MaxHeight = Math.Max(140, customMaxH),
             Background = Brush.Parse("#1e293b"),
             Foreground = Brushes.White,
             BorderBrush = Brush.Parse("#334155"),
@@ -970,7 +1685,7 @@ public sealed class SduiRenderer
             GridLinesVisibility = DataGridGridLinesVisibility.Horizontal
         };
 
-        var colDefs = new List<(string Key, string Header, string Format)>();
+        var colDefs = new List<(string Key, string Header, string Format, string WidthSpec)>();
         if (props.ValueKind == JsonValueKind.Object &&
             props.TryGetProperty("columns", out JsonElement cols) &&
             cols.ValueKind == JsonValueKind.Array)
@@ -980,45 +1695,47 @@ public sealed class SduiRenderer
                 if (col.ValueKind == JsonValueKind.String)
                 {
                     string h = col.GetString() ?? "Column";
-                    colDefs.Add((h, h, "text"));
+                    colDefs.Add((h, h, "text", "fit"));
                 }
                 else if (col.ValueKind == JsonValueKind.Object)
                 {
                     string k = GetStr(col, "key", "id");
                     string h = GetStr(col, "header", k);
                     string fmt = GetStr(col, "format", "text");
-                    colDefs.Add((k, h, fmt));
+                    string wSpec = GetStr(col, "width", "fit");
+                    colDefs.Add((k, h, fmt, wSpec));
                 }
             }
         }
 
-        foreach (var (key, header, _) in colDefs)
-        {
-            grid.Columns.Add(new DataGridTextColumn
-            {
-                Header = header,
-                Binding = new Binding($"[{key}]")
-            });
-        }
+        foreach (var (key, header, _, widthSpec) in colDefs)
+     {
+         DataGridLength colLen = ParseDataGridColumnWidth(widthSpec);
+         grid.Columns.Add(new DataGridTextColumn
+         {
+             Header = header,
+             Width = colLen,
+             MinWidth = colLen.IsStar ? 110 : 52,
+             Binding = new Binding($"[{key}]")
+         });
+     }
 
-        // Parse per-row actions + automatic IAM Operator Inspector hook
         var rowActions = new List<JsonElement>();
         if (props.ValueKind == JsonValueKind.Object &&
             props.TryGetProperty("row_actions", out JsonElement acts) &&
             acts.ValueKind == JsonValueKind.Array)
         {
-            foreach (JsonElement a in acts.EnumerateArray())
-            {
-                rowActions.Add(a.Clone());
-            }
+            foreach (JsonElement a in acts.EnumerateArray()) rowActions.Add(a.Clone());
         }
 
         bool isIamUserGrid = gridId.Equals("iam_users_grid", StringComparison.OrdinalIgnoreCase);
+
         if (rowActions.Count > 0 || isIamUserGrid)
         {
             grid.Columns.Add(new DataGridTemplateColumn
             {
                 Header = "Actions",
+                Width = DataGridLength.Auto,
                 CellTemplate = new FuncDataTemplate<Dictionary<string, string>>((row, _) =>
                 {
                     if (row == null) return new Panel();
@@ -1030,17 +1747,24 @@ public sealed class SduiRenderer
                     };
 
                     // [LANDMARK START: SECTION_DATAGRID_ROW_ACTION_DISPATCH]
-                    if (isIamUserGrid && _api.CurrentRole.Equals("Administrator", StringComparison.OrdinalIgnoreCase))
+                    bool canInspectOperators =
+                        _api.CurrentRole.Equals("Administrator", StringComparison.OrdinalIgnoreCase) ||
+                        _api.CurrentRole.Equals("TenantAdmin", StringComparison.OrdinalIgnoreCase);
+
+                    if (isIamUserGrid && canInspectOperators)
                     {
                         var inspectBtn = new Button
                         {
-                            Content = "Inspect / Access",
+                            Content = "Inspect / RBAC",
                             Background = Brush.Parse("#3f5bca"),
                             Foreground = Brushes.White,
                             FontSize = 12,
                             Padding = new Thickness(8, 4)
                         };
-                        inspectBtn.Click += async (_, _) => await OpenOperatorInspectorModalAsync(row, ResolveHostWindow(inspectBtn));
+                        if (!inDesignCanvas)
+                        {
+                            inspectBtn.Click += async (_, _) => await OpenOperatorInspectorModalAsync(row, ResolveHostWindow(inspectBtn));
+                        }
                         btnBar.Children.Add(inspectBtn);
                     }
 
@@ -1061,17 +1785,20 @@ public sealed class SduiRenderer
                             Padding = new Thickness(8, 4)
                         };
 
-                        actBtn.Click += async (_, _) =>
+                        if (!inDesignCanvas)
                         {
-                            string resolvedUrl = InterpolateRowTemplate(tmpl, row, rowKey);
-                            if (confirm)
+                            actBtn.Click += async (_, _) =>
                             {
-                                bool ok = await ShowConfirmDialogAsync(lbl, $"Confirm '{lbl}' on selected record?", ResolveHostWindow(actBtn));
-                                if (!ok) return;
-                            }
-                            await _api.SendRawJsonAsync(method, resolvedUrl, "{}");
-                            await RefreshAllComponentsAsync();
-                        };
+                                string resolvedUrl = InterpolateRowTemplate(tmpl, row, rowKey);
+                                if (confirm)
+                                {
+                                    bool ok = await ShowConfirmDialogAsync(lbl, $"Confirm '{lbl}' on selected record?", ResolveHostWindow(actBtn));
+                                    if (!ok) return;
+                                }
+                                await _api.SendRawJsonAsync(method, resolvedUrl, "{}");
+                                await RefreshAllComponentsAsync();
+                            };
+                        }
                         btnBar.Children.Add(actBtn);
                     }
                     // [LANDMARK END: SECTION_DATAGRID_ROW_ACTION_DISPATCH]
@@ -1086,21 +1813,14 @@ public sealed class SduiRenderer
         void ApplyFilter(string? filterQuery)
         {
             string q = (filterQuery ?? filterBox.Text ?? string.Empty).Trim();
-            if (string.IsNullOrEmpty(q))
-            {
-                grid.ItemsSource = allRows.ToList();
-                return;
-            }
-
-            grid.ItemsSource = allRows
-                .Where(r => r.Values.Any(v => v.Contains(q, StringComparison.OrdinalIgnoreCase)))
-                .ToList();
+            grid.ItemsSource = string.IsNullOrEmpty(q)
+                ? allRows.ToList()
+                : allRows.Where(r => r.Values.Any(v => v.Contains(q, StringComparison.OrdinalIgnoreCase))).ToList();
         }
 
         async Task FetchGridDataAsync(string? externalFilter)
         {
             if (string.IsNullOrWhiteSpace(actionUrl)) return;
-
             GatewayApiResult res = await _api.GetAsync(actionUrl, silent);
             if (!res.IsSuccess) return;
 
@@ -1126,22 +1846,15 @@ public sealed class SduiRenderer
                             dict[jp.Name] = FormatJsonScalar(jp.Value, "text");
                         }
 
-                        // Ensure every declared column key resolves cleanly (handles snake_case & formatted columns)
-                        foreach (var (colKey, _, fmt) in colDefs)
+                        foreach (var (colKey, _, fmt, _) in colDefs)
                         {
                             string snake = colKey.ToLowerInvariant().Replace(' ', '_');
                             if (item.TryGetProperty(colKey, out JsonElement exactVal))
-                            {
                                 dict[colKey] = FormatJsonScalar(exactVal, fmt);
-                            }
                             else if (item.TryGetProperty(snake, out JsonElement snakeVal))
-                            {
                                 dict[colKey] = FormatJsonScalar(snakeVal, fmt);
-                            }
                             else if (!dict.ContainsKey(colKey))
-                            {
                                 dict[colKey] = string.Empty;
-                            }
                         }
 
                         parsedRows.Add(dict);
@@ -1156,17 +1869,17 @@ public sealed class SduiRenderer
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 allRows = parsedRows;
-                if (externalFilter != null)
-                {
-                    filterBox.Text = externalFilter;
-                }
+                if (externalFilter != null) filterBox.Text = externalFilter;
                 ApplyFilter(externalFilter);
             });
         }
 
-        filterBox.TextChanged += (_, _) => ApplyFilter(filterBox.Text);
-        refreshBtn.Click += async (_, _) => await FetchGridDataAsync(null);
-        _refreshTargets[gridId] = FetchGridDataAsync;
+        if (!inDesignCanvas)
+        {
+            filterBox.TextChanged += (_, _) => ApplyFilter(filterBox.Text);
+            refreshBtn.Click += async (_, _) => await FetchGridDataAsync(null);
+            _refreshTargets[gridId] = FetchGridDataAsync;
+        }
 
         grid.Loaded += async (_, _) => await FetchGridDataAsync(null);
         wrapper.Children.Add(grid);
@@ -1259,6 +1972,7 @@ public sealed class SduiRenderer
         string action = GetStr(props, "action");
         string selectAction = GetStr(props, "select_action");
         bool silent = GetStr(props, "behaviour") == "api_call_silent";
+        bool inDesignCanvas = IsInDesignMode;
 
         var tree = new TreeView
         {
@@ -1269,17 +1983,33 @@ public sealed class SduiRenderer
             Padding = new Thickness(10)
         };
 
+        if (inDesignCanvas)
+        {
+            tree.Items.Add(new TreeViewItem { Header = $"TreeView ({action})", Foreground = Brush.Parse("#94a3b8") });
+            return tree;
+        }
+
+        bool suppressSelectionCallback = false;
+        TreeViewItem? selectedTargetItem = null;
+
         TreeViewItem BuildTreeNode(JsonElement el)
         {
             string nodeId = GetStr(el, "id");
             string label = GetStr(el, "label", GetStr(el, "name", nodeId));
+            bool isNodeSelected = GetBool(el, "selected", false);
+
             var item = new TreeViewItem
             {
                 Header = label,
                 Tag = nodeId,
-                Foreground = Brushes.White,
+                Foreground = isNodeSelected ? Brush.Parse("#d4af37") : Brushes.White,
+                FontWeight = isNodeSelected ? FontWeight.Bold : FontWeight.Normal,
                 IsExpanded = true
             };
+            if (isNodeSelected)
+            {
+                selectedTargetItem = item;
+            }
             if (el.TryGetProperty("children", out JsonElement kids) && kids.ValueKind == JsonValueKind.Array)
             {
                 foreach (JsonElement k in kids.EnumerateArray())
@@ -1292,6 +2022,10 @@ public sealed class SduiRenderer
 
         tree.SelectionChanged += async (_, _) =>
         {
+            if (suppressSelectionCallback)
+            {
+                return;
+            }
             if (!string.IsNullOrWhiteSpace(selectAction) && tree.SelectedItem is TreeViewItem tvi && tvi.Tag is string nid)
             {
                 string target = selectAction.Replace("{id}", Uri.EscapeDataString(nid), StringComparison.OrdinalIgnoreCase);
@@ -1309,6 +2043,7 @@ public sealed class SduiRenderer
             try
             {
                 using JsonDocument doc = JsonDocument.Parse(res.BodyText);
+                selectedTargetItem = null;
                 var nodes = new List<TreeViewItem>();
                 if (doc.RootElement.ValueKind == JsonValueKind.Array)
                 {
@@ -1316,8 +2051,20 @@ public sealed class SduiRenderer
                 }
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
-                    tree.Items.Clear();
-                    foreach (TreeViewItem n in nodes) tree.Items.Add(n);
+                    suppressSelectionCallback = true;
+                    try
+                    {
+                        tree.Items.Clear();
+                        foreach (TreeViewItem n in nodes) tree.Items.Add(n);
+                        if (selectedTargetItem != null)
+                        {
+                            tree.SelectedItem = selectedTargetItem;
+                        }
+                    }
+                    finally
+                    {
+                        suppressSelectionCallback = false;
+                    }
                 });
             }
             catch { }
@@ -2319,26 +3066,80 @@ public sealed class SduiRenderer
 
     // ==========================================================================
     // [LANDMARK START: SECTION_OPERATOR_INSPECTOR_AND_CONFIRM_MODAL]
-    // IAM Operator Inspector (Normalised PNG/JPEG Avatar Upload + Live Feedback)
+    // Scoped IAM Operator Inspector + Collapsible Per-Application RBAC Sub-Menus
+    // Copyright (C) 2026 Cel-Tech-Serv Pty Ltd - License: AGPL-3.0-or-later
     // ==========================================================================
+    private static void InferEntitlementGrouping(
+        JsonElement item,
+        string appId,
+        out string appGroupTitle,
+        out string categoryTitle)
+    {
+        string explicitGroup = GetStr(item, "app_group");
+        string explicitCat = GetStr(item, "category");
+        if (!string.IsNullOrWhiteSpace(explicitGroup) && !string.IsNullOrWhiteSpace(explicitCat))
+        {
+            appGroupTitle = explicitGroup;
+            categoryTitle = explicitCat;
+            return;
+        }
+
+        if (appId.StartsWith("osl_", StringComparison.OrdinalIgnoreCase))
+        {
+            appGroupTitle = !string.IsNullOrWhiteSpace(explicitGroup)
+                ? explicitGroup
+                : "OSL: Sovereign Accounting Suite";
+
+            if (!string.IsNullOrWhiteSpace(explicitCat))
+            {
+                categoryTitle = explicitCat;
+            }
+            else if (appId.StartsWith("osl_role_", StringComparison.OrdinalIgnoreCase))
+            {
+                categoryTitle = "2. Sovereign Role Clearances";
+            }
+            else if (appId.StartsWith("osl_book_", StringComparison.OrdinalIgnoreCase) ||
+                     appId.StartsWith("osl_grant_", StringComparison.OrdinalIgnoreCase))
+            {
+                categoryTitle = "3. Tenancy Books & Cross-Tenancy Access";
+            }
+            else
+            {
+                categoryTitle = "1. Application Workspaces";
+            }
+            return;
+        }
+
+        int underscore = appId.IndexOf('_');
+        string prefix = underscore > 0 ? appId[..underscore].ToUpperInvariant() : appId.ToUpperInvariant();
+        appGroupTitle = !string.IsNullOrWhiteSpace(explicitGroup) ? explicitGroup : $"{prefix} Sovereign Module";
+        categoryTitle = !string.IsNullOrWhiteSpace(explicitCat) ? explicitCat : "Module Capabilities & Access";
+    }
+
     private async Task OpenOperatorInspectorModalAsync(Dictionary<string, string> row, Window? hostWindow = null)
     {
         string userId = row.TryGetValue("user_id", out string? uid) ? uid : string.Empty;
         string username = row.TryGetValue("username", out string? un) ? un : string.Empty;
         string fullName = row.TryGetValue("full_name", out string? fn) && !string.IsNullOrWhiteSpace(fn) ? fn : username;
         string role = row.TryGetValue("role", out string? rl) ? rl : "User";
+        string operatorTenancy = row.TryGetValue("tenancy_id", out string? tid) && !string.IsNullOrWhiteSpace(tid)
+            ? tid
+            : _api.CurrentTenancyId;
         bool isActive = row.TryGetValue("is_active", out string? act) &&
                         (act.Equals("Yes", StringComparison.OrdinalIgnoreCase) || act.Equals("true", StringComparison.OrdinalIgnoreCase));
 
         if (!CtsValidate.IsValidUuid(userId)) return;
 
+        CtsDiagnostics.Trace("CTS-SDUI-RBAC",
+            $"Opening Operator & RBAC Sub-Menu Inspector for @{username} (tenancy={operatorTenancy})");
+
         Window dialogOwner = hostWindow ?? _ownerWindow;
         var modal = new Window
         {
-            Title = $"Manage Operator @{username} | Cel-Tech-Serv Pty Ltd",
+            Title = $"Operator & App RBAC — @{username} [{operatorTenancy}] | Cel-Tech-Serv Pty Ltd",
             Icon = _ownerWindow.Icon,
-            Width = 680,
-            MaxHeight = 820,
+            Width = 720,
+            MaxHeight = 840,
             SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Background = Brush.Parse("#0f172a"),
@@ -2347,7 +3148,7 @@ public sealed class SduiRenderer
 
         var root = new StackPanel { Spacing = 14 };
 
-        // 1. Avatar Preview + Normalised CWE-20 Upload + Live Diagnostic Status
+        // 1. Avatar Preview + Normalised CWE-20 Upload + Tenancy Badge
         var avatarInitials = new TextBlock
         {
             Text = AvatarImageHelper.BuildInitials(fullName),
@@ -2501,26 +3302,76 @@ public sealed class SduiRenderer
         {
             VerticalAlignment = VerticalAlignment.Center,
             Spacing = 6,
-            MaxWidth = 520,
+            MaxWidth = 540,
             Children =
             {
-                new TextBlock { Text = $"@{username}", FontWeight = FontWeight.Bold, FontSize = 16, Foreground = Brush.Parse("#d4af37") },
+                new TextBlock
+                {
+                    Text = $"@{username}  •  Tenancy: {operatorTenancy}",
+                    FontWeight = FontWeight.Bold,
+                    FontSize = 16,
+                    Foreground = Brush.Parse("#d4af37")
+                },
                 uploadBtn,
                 avatarStatusText
             }
         });
         root.Children.Add(avatarBar);
 
-        // 2. Full Name, Role & Active Toggle
+        // 2. Full Name, Dynamic Assignable Zero-Trust Role & Active Toggle
         var nameInput = new TextBox { Text = fullName, PlaceholderText = "Full Name" };
         var roleCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
-        string[] roles = { "User", "Operator", "Auditor", "Administrator" };
-        var roleItems = roles.Select(r => new ComboBoxItem { Content = r, Tag = r }).ToList();
-        roleCombo.ItemsSource = roleItems;
-        roleCombo.SelectedIndex = Math.Max(0, Array.FindIndex(roles, r => r.Equals(role, StringComparison.OrdinalIgnoreCase)));
+
+        var roleOptions = new List<(string Value, string Label)>();
+        GatewayApiResult roleOptRes = await _api.GetAsync("/api/v1/roles/assignable", true);
+        if (roleOptRes.IsSuccess)
+        {
+            try
+            {
+                using JsonDocument rDoc = JsonDocument.Parse(roleOptRes.BodyText);
+                if (rDoc.RootElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement rEl in rDoc.RootElement.EnumerateArray())
+                    {
+                        string rv = GetStr(rEl, "value");
+                        string rlLbl = GetStr(rEl, "label", rv);
+                        if (!string.IsNullOrEmpty(rv))
+                        {
+                            roleOptions.Add((rv, rlLbl));
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        if (roleOptions.Count == 0)
+        {
+            roleOptions.Add(("User", "Standard User / Client"));
+            roleOptions.Add(("Operator", "Technical / Practice Operator"));
+            roleOptions.Add(("Auditor", "Read-Only Auditor"));
+            roleOptions.Add(("TenantAdmin", "Tenancy / Firm Owner (Scoped Admin)"));
+            if (_api.CurrentRole.Equals("Administrator", StringComparison.OrdinalIgnoreCase))
+            {
+                roleOptions.Add(("Administrator", "Root System Administrator"));
+            }
+        }
+
+        if (!roleOptions.Any(r => r.Value.Equals(role, StringComparison.OrdinalIgnoreCase)))
+        {
+            roleOptions.Add((role, role));
+        }
+
+        var roleComboItems = roleOptions
+            .Select(r => new ComboBoxItem { Content = r.Label, Tag = r.Value })
+            .ToList();
+        roleCombo.ItemsSource = roleComboItems;
+        roleCombo.SelectedIndex = Math.Max(
+            0,
+            roleOptions.FindIndex(r => r.Value.Equals(role, StringComparison.OrdinalIgnoreCase)));
 
         var profileStatusText = new TextBlock { IsVisible = false, FontSize = 12, FontWeight = FontWeight.SemiBold };
-        var saveProfileBtn = new Button { Content = "Save Profile", Background = Brush.Parse("#007b5f"), Foreground = Brushes.White, FontWeight = FontWeight.Bold };
+        var saveProfileBtn = new Button { Content = "Save Main Engine Role", Background = Brush.Parse("#007b5f"), Foreground = Brushes.White, FontWeight = FontWeight.Bold };
         var toggleActiveBtn = new Button
         {
             Content = isActive ? "Suspend Operator" : "Activate Operator",
@@ -2534,7 +3385,7 @@ public sealed class SduiRenderer
             string selectedRole = (roleCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? role;
             GatewayApiResult sr = await _api.PutJsonAsync($"/api/v1/users/{userId}", new { full_name = nameInput.Text?.Trim() ?? fullName, role = selectedRole });
             profileStatusText.Text = sr.IsSuccess
-                ? "Profile saved."
+                ? $"Saved engine profile & role ('{selectedRole}')."
                 : (DaemonGatewayClient.ExtractJsonField(sr.BodyText, "error") ?? $"Rejected (HTTP {sr.StatusCode})");
             profileStatusText.Foreground = Brush.Parse(sr.IsSuccess ? "#10b981" : "#ef4444");
             profileStatusText.IsVisible = true;
@@ -2562,15 +3413,15 @@ public sealed class SduiRenderer
 
         root.Children.Add(new TextBlock { Text = "Full Name", FontSize = 12, Foreground = Brush.Parse("#94a3b8") });
         root.Children.Add(nameInput);
-        root.Children.Add(new TextBlock { Text = "Zero-Trust Role", FontSize = 12, Foreground = Brush.Parse("#94a3b8") });
+        root.Children.Add(new TextBlock { Text = "Main Zero-Trust Engine Role", FontSize = 12, Foreground = Brush.Parse("#94a3b8") });
         root.Children.Add(roleCombo);
         root.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { saveProfileBtn, toggleActiveBtn } });
         root.Children.Add(profileStatusText);
 
-        // 3. Federated App Module Entitlements
-        var entWrap = new WrapPanel { Orientation = Orientation.Horizontal };
-        var entOriginal = new Dictionary<string, bool>();
-        var entChecks = new Dictionary<string, CheckBox>();
+        // 3. Collapsible Plugged-In Application RBAC Sub-Menus
+        var entOriginal = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var entChecks = new Dictionary<string, CheckBox>(StringComparer.OrdinalIgnoreCase);
+        var groupedMenus = new Dictionary<string, Dictionary<string, List<(CheckBox Box, string Description)>>>(StringComparer.OrdinalIgnoreCase);
         var extensionsHost = new ContentControl();
 
         async Task ReloadExtensionsAsync()
@@ -2600,41 +3451,181 @@ public sealed class SduiRenderer
                     {
                         string appId = GetStr(item, "id");
                         string appName = GetStr(item, "name", appId);
+                        string desc = GetStr(item, "description");
                         bool granted = GetBool(item, "has_access", false);
+                        bool locked = GetBool(item, "read_only", false);
                         if (string.IsNullOrEmpty(appId)) continue;
 
+                        InferEntitlementGrouping(item, appId, out string appGroup, out string catTitle);
+
                         entOriginal[appId] = granted;
-                        var cb = new CheckBox { Content = appName, IsChecked = granted, Margin = new Thickness(0, 0, 14, 6), Foreground = Brushes.White };
+                        var cb = new CheckBox
+                        {
+                            Content = appName,
+                            IsChecked = granted,
+                            IsEnabled = !locked,
+                            Foreground = Brushes.White,
+                            FontWeight = FontWeight.SemiBold
+                        };
                         entChecks[appId] = cb;
-                        entWrap.Children.Add(cb);
+
+                        if (!groupedMenus.TryGetValue(appGroup, out var catDict))
+                        {
+                            catDict = new Dictionary<string, List<(CheckBox, string)>>(StringComparer.OrdinalIgnoreCase);
+                            groupedMenus[appGroup] = catDict;
+                        }
+                        if (!catDict.TryGetValue(catTitle, out var itemList))
+                        {
+                            itemList = new List<(CheckBox, string)>();
+                            catDict[catTitle] = itemList;
+                        }
+                        itemList.Add((cb, desc));
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                CtsDiagnostics.Warn("CTS-SDUI-RBAC", $"Failed parsing federated entitlements: {ex.Message}");
+            }
         }
 
         if (entChecks.Count > 0)
         {
-            var saveEntBtn = new Button { Content = "Save Module Entitlements", Background = Brush.Parse("#3f5bca"), Foreground = Brushes.White, FontWeight = FontWeight.Bold };
-            saveEntBtn.Click += async (_, _) =>
+            root.Children.Add(new TextBlock
             {
-                foreach (var (appId, cb) in entChecks)
+                Text = "Plugged-In Application RBAC Sub-Menus",
+                FontSize = 15,
+                FontWeight = FontWeight.Bold,
+                Foreground = Brush.Parse("#d4af37"),
+                Margin = new Thickness(0, 10, 0, 2)
+            });
+
+            foreach (var (appGroup, categories) in groupedMenus.OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                var appSubStack = new StackPanel { Spacing = 10 };
+
+                foreach (var (catName, items) in categories.OrderBy(c => c.Key, StringComparer.OrdinalIgnoreCase))
                 {
-                    bool nowChecked = cb.IsChecked == true;
-                    if (!entOriginal.TryGetValue(appId, out bool prev) || prev != nowChecked)
+                    var catCard = new StackPanel { Spacing = 6, Margin = new Thickness(0, 2, 0, 4) };
+                    catCard.Children.Add(new TextBlock
                     {
-                        GatewayApiResult r = await _api.PutJsonAsync(
-                            $"/api/v1/users/{Uri.EscapeDataString(username)}/entitlements/{Uri.EscapeDataString(appId)}",
-                            new { user_id = userId, app_id = appId, has_access = nowChecked });
-                        if (r.IsSuccess) entOriginal[appId] = nowChecked;
+                        Text = catName.ToUpperInvariant(),
+                        FontSize = 11,
+                        FontWeight = FontWeight.Bold,
+                        Foreground = Brush.Parse("#94a3b8")
+                    });
+
+                    foreach (var (cb, desc) in items)
+                    {
+                        catCard.Children.Add(cb);
+                        if (!string.IsNullOrWhiteSpace(desc))
+                        {
+                            catCard.Children.Add(new TextBlock
+                            {
+                                Text = desc,
+                                FontSize = 11,
+                                Foreground = Brush.Parse("#64748b"),
+                                Margin = new Thickness(26, -4, 0, 4),
+                                TextWrapping = TextWrapping.Wrap
+                            });
+                        }
                     }
+
+                    appSubStack.Children.Add(new Border
+                    {
+                        Background = Brush.Parse("#0f172a"),
+                        BorderBrush = Brush.Parse("#334155"),
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(6),
+                        Padding = new Thickness(12, 10),
+                        Child = catCard
+                    });
                 }
-                await ReloadExtensionsAsync();
+
+                root.Children.Add(new Expander
+                {
+                    Header = new TextBlock
+                    {
+                        Text = $"{appGroup}  ({categories.Sum(c => c.Value.Count)} options)",
+                        FontWeight = FontWeight.Bold,
+                        Foreground = Brush.Parse("#f8fafc")
+                    },
+                    IsExpanded = true,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    Background = Brush.Parse("#1e293b"),
+                    BorderBrush = Brush.Parse("#334155"),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(12),
+                    Content = appSubStack
+                });
+            }
+
+            var entStatusText = new TextBlock { IsVisible = false, FontSize = 12, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
+            var saveEntBtn = new Button
+            {
+                Content = "Save Application RBAC Entitlements",
+                Background = Brush.Parse("#3f5bca"),
+                Foreground = Brushes.White,
+                FontWeight = FontWeight.Bold,
+                Padding = new Thickness(16, 10)
             };
 
-            root.Children.Add(new TextBlock { Text = "Federated App Entitlements", FontWeight = FontWeight.Bold, Foreground = Brush.Parse("#d4af37"), Margin = new Thickness(0, 8, 0, 0) });
-            root.Children.Add(entWrap);
+            saveEntBtn.Click += async (_, _) =>
+            {
+                saveEntBtn.IsEnabled = false;
+                int updatedCount = 0;
+                string? firstError = null;
+
+                try
+                {
+                    foreach (var (appId, cb) in entChecks)
+                    {
+                        bool nowChecked = cb.IsChecked == true;
+                        if (!entOriginal.TryGetValue(appId, out bool prev) || prev != nowChecked)
+                        {
+                            GatewayApiResult r = await _api.PutJsonAsync(
+                                $"/api/v1/users/{Uri.EscapeDataString(username)}/entitlements/{Uri.EscapeDataString(appId)}",
+                                new { user_id = userId, app_id = appId, has_access = nowChecked });
+                            if (r.IsSuccess)
+                            {
+                                entOriginal[appId] = nowChecked;
+                                updatedCount++;
+                            }
+                            else
+                            {
+                                firstError ??= DaemonGatewayClient.ExtractJsonField(r.BodyText, "error")
+                                               ?? DaemonGatewayClient.ExtractJsonField(r.BodyText, "message")
+                                               ?? $"HTTP {r.StatusCode}";
+                                cb.IsChecked = prev;
+                            }
+                        }
+                    }
+
+                    if (firstError != null)
+                    {
+                        entStatusText.Text = $"RBAC update rejected: {firstError}";
+                        entStatusText.Foreground = Brush.Parse("#ef4444");
+                    }
+                    else
+                    {
+                        entStatusText.Text = updatedCount > 0
+                            ? $"Committed {updatedCount} RBAC entitlement change(s)."
+                            : "No entitlement changes selected.";
+                        entStatusText.Foreground = Brush.Parse("#10b981");
+                    }
+                    entStatusText.IsVisible = true;
+
+                    await ReloadExtensionsAsync();
+                    await RefreshAllComponentsAsync();
+                }
+                finally
+                {
+                    saveEntBtn.IsEnabled = true;
+                }
+            };
+
             root.Children.Add(saveEntBtn);
+            root.Children.Add(entStatusText);
         }
 
         root.Children.Add(extensionsHost);
@@ -2786,15 +3777,43 @@ public sealed class SduiRenderer
             ? p.GetString() ?? fallback
             : fallback;
 
-    private static int GetInt(JsonElement obj, string key, int fallback = 0) =>
-        obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out JsonElement p) && p.TryGetInt32(out int v)
-            ? v
-            : fallback;
+    // [LANDMARK START: SECTION_SAFE_JSON_NUMERIC_ACCESSORS]
+    private static int GetInt(JsonElement obj, string key, int fallback = 0)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(key, out JsonElement p))
+        {
+            return fallback;
+        }
+        if (p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out int v))
+        {
+            return v;
+        }
+        if (p.ValueKind == JsonValueKind.String &&
+            int.TryParse(p.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int sv))
+        {
+            return sv;
+        }
+        return fallback;
+    }
 
-    private static double GetDouble(JsonElement obj, string key, double fallback = 0.0) =>
-        obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out JsonElement p) && p.TryGetDouble(out double v)
-            ? v
-            : fallback;
+    private static double GetDouble(JsonElement obj, string key, double fallback = 0.0)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(key, out JsonElement p))
+        {
+            return fallback;
+        }
+        if (p.ValueKind == JsonValueKind.Number && p.TryGetDouble(out double v))
+        {
+            return v;
+        }
+        if (p.ValueKind == JsonValueKind.String &&
+            double.TryParse(p.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double sv))
+        {
+            return sv;
+        }
+        return fallback;
+    }
+    // [LANDMARK END: SECTION_SAFE_JSON_NUMERIC_ACCESSORS]
 
     private static bool GetBool(JsonElement obj, string key, bool fallback = false) =>
         obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out JsonElement p) && p.ValueKind is JsonValueKind.True or JsonValueKind.False
