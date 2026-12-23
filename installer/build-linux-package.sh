@@ -30,7 +30,7 @@ dotnet publish "${ROOT_DIR}/CTS.ZeroTrust.UI/CTS.ZeroTrust.UI.csproj" \
     -p:PublishSingleFile=true -p:DebugType=embedded \
     -o "${STAGE_DIR}/client"
 
-cp "${SCRIPT_DIR}/install-linux-openrc.sh" "${STAGE_DIR}/install.sh"
+cp "${SCRIPT_DIR}/install-linux.sh" "${STAGE_DIR}/install.sh"
 chmod 0755 "${STAGE_DIR}/install.sh" \
            "${STAGE_DIR}/daemon/CTS.ZeroTrust.Daemon" \
            "${STAGE_DIR}/client/CTS.ZeroTrust.UI"

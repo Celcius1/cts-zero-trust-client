@@ -141,6 +141,12 @@ public partial class MainWindow : Window
     // ==========================================================================
     // INITIAL BOOT: QUERY PRIVILEGED DAEMON MACHINE VAULT
     // ==========================================================================
+    // ==========================================================================
+    // [LANDMARK START: SECTION_INITIAL_DAEMON_BOOT_CHECK]
+    // INITIAL BOOT: QUERY PRIVILEGED DAEMON MACHINE VAULT
+    // Guarded against unexpected exceptions so async void UI lifecycle handlers
+    // never abort the Avalonia X11/Win32 dispatcher loop.
+    // ==========================================================================
     private async void OnWindowLoaded(object? sender, RoutedEventArgs e) =>
         await InitialiseFromDaemonAsync();
 
@@ -149,20 +155,40 @@ public partial class MainWindow : Window
 
     private async Task InitialiseFromDaemonAsync()
     {
+        CtsDiagnostics.Trace("CTS-UI-BOOT", "Entering InitialiseFromDaemonAsync()...");
         ShowOnlyPanel(LoadingPanel);
         RetryDaemonBtn.IsVisible = false;
         LoadingProgressBar.IsVisible = true;
         LoadingStatusText.Text = "Querying Cel-Tech-Serv Privileged Daemon over local IPC...";
 
-        DaemonIpcResponse status = await _api.GetVaultStatusAsync();
+        DaemonIpcResponse status;
+        try
+        {
+            status = await _api.GetVaultStatusAsync();
+        }
+        catch (Exception ex)
+        {
+            CtsDiagnostics.Error("CTS-UI-BOOT", $"Unhandled exception querying Daemon vault status: {ex}");
+            status = new DaemonIpcResponse
+            {
+                Success = false,
+                ErrorMessage = ex.Message
+            };
+        }
+
         UpdateEndpointBadge(status);
 
         if (!status.Success)
         {
             CtsDiagnostics.Warn("CTS-UI-BOOT", $"Daemon unreachable: {status.ErrorMessage}");
             LoadingProgressBar.IsVisible = false;
+
+            string startHint = OperatingSystem.IsWindows()
+                ? "Start CTS.ZeroTrust.Daemon in an Administrator terminal, then click Retry."
+                : "Start cts-zte-daemon (e.g. sudo rc-service cts-zte-daemon start), then click Retry.";
+
             LoadingStatusText.Text =
-                "Privileged Daemon is not running.\nStart CTS.ZeroTrust.Daemon in an Administrator/root terminal, then click Retry.";
+                $"Privileged Daemon is unreachable.\n{status.ErrorMessage}\n\n{startHint}";
             RetryDaemonBtn.IsVisible = true;
             return;
         }
@@ -180,6 +206,9 @@ public partial class MainWindow : Window
             ShowOnlyPanel(BootstrapPanel);
         }
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_INITIAL_DAEMON_BOOT_CHECK]
+    // ==========================================================================
 
     // ==========================================================================
     // MULTI-USER PROFILE SELECTION & .CAI ADOPTION CEREMONY

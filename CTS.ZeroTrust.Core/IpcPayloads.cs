@@ -153,6 +153,14 @@ public static class DaemonIpcTransport
         }
     }
 
+    // ==========================================================================
+    // [LANDMARK START: SECTION_IPC_CLIENT_SEND_FRAME]
+    // Sends a single length-prefixed request frame from userspace UI to the
+    // privileged Daemon and awaits the response across Windows, Linux, or macOS.
+    // Catches OS-specific transport failures (such as Linux SocketException 99
+    // when daemon.sock is absent or 13 on EACCES) and returns a structured
+    // DaemonIpcResponse instead of crashing async void UI callers.
+    // ==========================================================================
     /// <summary>
     /// Sends a single request frame from userspace UI to the privileged Daemon
     /// and awaits the Daemon's response across Windows, Linux, or macOS.
@@ -165,7 +173,7 @@ public static class DaemonIpcTransport
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(externalToken);
         cts.CancelAfter(timeoutMs);
 
-        CtsDiagnostics.Trace("CTS-IPC-CLIENT", $"Dispatching IPC operation '{request.Operation}' to Daemon...");
+        CtsDiagnostics.Trace("CTS-IPC-CLIENT", $"Dispatching IPC operation '{request.Operation}' (timeout={timeoutMs}ms)...");
 
         byte[] reqBytes = JsonSerializer.SerializeToUtf8Bytes(request);
 
@@ -173,6 +181,7 @@ public static class DaemonIpcTransport
         {
             if (OperatingSystem.IsWindows())
             {
+                CtsDiagnostics.Trace("CTS-IPC-CLIENT", $"Connecting to Windows NamedPipe '{WindowsPipeName}'...");
                 await using var pipe = new NamedPipeClientStream(
                     ".",
                     WindowsPipeName,
@@ -180,8 +189,11 @@ public static class DaemonIpcTransport
                     PipeOptions.Asynchronous);
 
                 await pipe.ConnectAsync(cts.Token).ConfigureAwait(false);
+                CtsDiagnostics.Trace("CTS-IPC-CLIENT", $"NamedPipe connected. Writing {reqBytes.Length} byte frame for '{request.Operation}'...");
                 await WriteFrameAsync(pipe, reqBytes, cts.Token).ConfigureAwait(false);
+
                 byte[] respBytes = await ReadFrameAsync(pipe, cts.Token).ConfigureAwait(false);
+                CtsDiagnostics.Trace("CTS-IPC-CLIENT", $"Received {respBytes.Length} byte response frame for '{request.Operation}'.");
 
                 return JsonSerializer.Deserialize<DaemonIpcResponse>(respBytes)
                        ?? new DaemonIpcResponse { Success = false, ErrorMessage = "Empty IPC response from Daemon." };
@@ -189,16 +201,66 @@ public static class DaemonIpcTransport
             else
             {
                 string sockPath = GetUnixSocketPath();
+                CtsDiagnostics.Trace("CTS-IPC-CLIENT", $"Connecting to AF_UNIX socket '{sockPath}' for '{request.Operation}'...");
+
                 using var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
                 await socket.ConnectAsync(new UnixDomainSocketEndPoint(sockPath), cts.Token).ConfigureAwait(false);
 
+                CtsDiagnostics.Trace("CTS-IPC-CLIENT", $"AF_UNIX connected. Writing {reqBytes.Length} byte frame for '{request.Operation}'...");
                 await using var netStream = new NetworkStream(socket, ownsSocket: false);
                 await WriteFrameAsync(netStream, reqBytes, cts.Token).ConfigureAwait(false);
+
                 byte[] respBytes = await ReadFrameAsync(netStream, cts.Token).ConfigureAwait(false);
+                CtsDiagnostics.Trace("CTS-IPC-CLIENT", $"Received {respBytes.Length} byte response frame for '{request.Operation}'.");
 
                 return JsonSerializer.Deserialize<DaemonIpcResponse>(respBytes)
                        ?? new DaemonIpcResponse { Success = false, ErrorMessage = "Empty IPC response from Daemon." };
             }
+        }
+        catch (SocketException sockEx)
+        {
+            // On Linux, .NET maps ENOENT (missing .sock file) to AddressNotAvailable (errno 99)
+            // and EACCES (root-only socket permissions) to AccessDenied (errno 13).
+            string sockPath = GetUnixSocketPath();
+            string hint = sockEx.SocketErrorCode switch
+            {
+                SocketError.AddressNotAvailable or SocketError.ConnectionRefused =>
+                    $"Privileged Daemon socket '{sockPath}' is not active (is cts-zte-daemon running?).",
+                SocketError.AccessDenied =>
+                    $"Permission denied on '{sockPath}' (verify socket mode/group allows desktop user access).",
+                _ =>
+                    $"Unix socket failure on '{sockPath}' ({sockEx.SocketErrorCode} / errno {sockEx.NativeErrorCode}): {sockEx.Message}"
+            };
+
+            CtsDiagnostics.Warn("CTS-IPC-CLIENT", $"IPC SocketException during '{request.Operation}': {hint}");
+            return new DaemonIpcResponse { Success = false, ErrorMessage = hint };
+        }
+        catch (UnauthorizedAccessException authEx)
+        {
+            CtsDiagnostics.Warn("CTS-IPC-CLIENT", $"IPC permission denied during '{request.Operation}': {authEx.Message}");
+            return new DaemonIpcResponse
+            {
+                Success = false,
+                ErrorMessage = $"IPC permission denied contacting Privileged Daemon: {authEx.Message}"
+            };
+        }
+        catch (OperationCanceledException) when (!externalToken.IsCancellationRequested)
+        {
+            CtsDiagnostics.Warn("CTS-IPC-CLIENT", $"IPC operation '{request.Operation}' timed out after {timeoutMs}ms.");
+            return new DaemonIpcResponse
+            {
+                Success = false,
+                ErrorMessage = $"Timed out waiting for Privileged Daemon ({timeoutMs} ms)."
+            };
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException or JsonException or InvalidDataException)
+        {
+            CtsDiagnostics.Error("CTS-IPC-CLIENT", $"IPC transport failure during '{request.Operation}': {ex.GetType().Name} - {ex.Message}");
+            return new DaemonIpcResponse
+            {
+                Success = false,
+                ErrorMessage = $"Daemon IPC error: {ex.Message}"
+            };
         }
         finally
         {
@@ -206,4 +268,7 @@ public static class DaemonIpcTransport
             System.Security.Cryptography.CryptographicOperations.ZeroMemory(reqBytes);
         }
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_IPC_CLIENT_SEND_FRAME]
+    // ==========================================================================
 }
