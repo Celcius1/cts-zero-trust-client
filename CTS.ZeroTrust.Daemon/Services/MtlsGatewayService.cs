@@ -7,6 +7,9 @@
 // and derivative works in accordance with AGPLv3 Section 7.
 // ==============================================================================
 
+using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Security;
@@ -15,21 +18,34 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using CTS.ZeroTrust.Core;
+using Microsoft.Extensions.Logging;
 
 namespace CTS.ZeroTrust.Daemon.Services;
 
-public sealed class MtlsGatewayService : IDisposable
+public sealed partial class MtlsGatewayService : IDisposable
 {
+    // ==========================================================================
+    // [LANDMARK START: SECTION_MTLS_GATEWAY_FIELDS_AND_VALIDATORS]
+    // Core service dependencies, pooled mTLS 1.3 clients & CWE-20 allow-lists
+    // ==========================================================================
     private readonly ILogger<MtlsGatewayService> _logger;
     private readonly MachineVaultService _vaultService;
     private readonly WireGuardService _wgService;
     private readonly SemaphoreSlim _clientLock = new(1, 1);
 
     private HttpClient? _permanentHttpClient;
+    private HttpClient? _streamingHttpClient;
     private SocketsHttpHandler? _permanentHandler;
     private X509Certificate2? _activeClientCert;
     private string? _activeBoundCertSha256;
+
+    // Strict CWE-20 allow-list for HTTP byte-range seeking headers from LibVLC
+    [GeneratedRegex(@"^bytes=[0-9]{0,20}-[0-9]{0,20}$", RegexOptions.CultureInvariant)]
+    private static partial Regex ByteRangeHeaderRegex();
 
     public MtlsGatewayService(
         ILogger<MtlsGatewayService> logger,
@@ -42,11 +58,50 @@ public sealed class MtlsGatewayService : IDisposable
     }
 
     /// <summary>
+    /// Enforces CWE-20 Zero-Trust allow-list checks on all relative Plane B gateway paths.
+    /// Rejects traversal sequences, control characters, protocol-relative URLs, and bootstrap paths.
+    /// </summary>
+    public static bool ValidateRelativeGatewayPath(
+        string? rawPath,
+        out string cleanPath,
+        out string? errorMessage)
+    {
+        cleanPath = rawPath?.Trim() ?? string.Empty;
+
+        if (string.IsNullOrEmpty(cleanPath) ||
+            !cleanPath.StartsWith('/') ||
+            cleanPath.StartsWith("//", StringComparison.Ordinal) ||
+            cleanPath.Contains("..", StringComparison.Ordinal) ||
+            cleanPath.Contains('\r') ||
+            cleanPath.Contains('\n') ||
+            cleanPath.StartsWith("/api/v1/bootstrap/", StringComparison.OrdinalIgnoreCase))
+        {
+            errorMessage = "CWE-20 Rejection: Disallowed or non-relative gateway path.";
+            return false;
+        }
+
+        errorMessage = null;
+        return true;
+    }
+
+    public static bool IsValidByteRangeHeader(string? rawRange) =>
+        !string.IsNullOrWhiteSpace(rawRange) && ByteRangeHeaderRegex().IsMatch(rawRange.Trim());
+    // ==========================================================================
+    // [LANDMARK END: SECTION_MTLS_GATEWAY_FIELDS_AND_VALIDATORS]
+    // ==========================================================================
+
+    // ==========================================================================
+    // [LANDMARK START: SECTION_MTLS_PERMANENT_CHANNEL_ACTIVATION]
+    // Verifies or brings up the pinned WireGuard interface and mTLS 1.3 pool
+    // ==========================================================================
+    /// <summary>
     /// Ensures the permanent WireGuard tunnel and mTLS 1.3 client pool are active
     /// for a provisioned endpoint.
     /// </summary>
     public async Task<(bool Success, string? Error)> EnsurePermanentChannelActiveAsync(CancellationToken ct = default)
     {
+        CtsDiagnostics.Trace("CTS-MTLS", "Checking permanent WireGuard & mTLS 1.3 channel readiness...");
+
         MachineVaultState? vault = await _vaultService.GetStateAsync(ct).ConfigureAwait(false);
         if (vault == null)
         {
@@ -55,6 +110,8 @@ public sealed class MtlsGatewayService : IDisposable
 
         if (!_wgService.IsTunnelActive || !string.Equals(_wgService.ActiveAssignedIp, vault.AssignedVpnIp, StringComparison.Ordinal))
         {
+            CtsDiagnostics.Trace("CTS-MTLS", $"Tunnel inactive or IP drift detected; bringing up WireGuard ({vault.AssignedVpnIp})...");
+
             var spec = new WireGuardTunnelSpec
             {
                 PrivateKeyBase64 = vault.WireGuardPrivateKey,
@@ -73,14 +130,22 @@ public sealed class MtlsGatewayService : IDisposable
             // Reset pooled mTLS sockets whenever the underlying virtual adapter rotates
             await ResetPermanentHttpClientAsync(vault, ct).ConfigureAwait(false);
         }
-        else if (_permanentHttpClient == null || _activeBoundCertSha256 != vault.ClientCertSha256)
+        else if (_permanentHttpClient == null || _streamingHttpClient == null || _activeBoundCertSha256 != vault.ClientCertSha256)
         {
+            CtsDiagnostics.Trace("CTS-MTLS", "Initialising or refreshing pinned mTLS 1.3 HttpClient pool...");
             await ResetPermanentHttpClientAsync(vault, ct).ConfigureAwait(false);
         }
 
         return (true, null);
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_MTLS_PERMANENT_CHANNEL_ACTIVATION]
+    // ==========================================================================
 
+    // ==========================================================================
+    // [LANDMARK START: SECTION_MTLS_CAI_CSR_HANDOVER]
+    // Schema v3 .cai Argon2id unsealing, ECDSA P-256 CSR generation & handover
+    // ==========================================================================
     /// <summary>
     /// Executes the full Schema v3 .cai adoption or shared-desktop additional
     /// operator enrolment inside the privileged Daemon.
@@ -115,7 +180,7 @@ public sealed class MtlsGatewayService : IDisposable
                 (permWgPriv, permWgPub) = CaiCrypto.GenerateWireGuardKeyPair();
             }
 
-            // 3. Generate permanent ECDSA P-256 private key and CSR locally (private key never leaves endpoint)
+            // 3. Generate permanent ECDSA P-256 private key and CSR locally (private key stays on endpoint)
             var (permMtlsKeyPem, csrPem) = CaiCrypto.GenerateDeviceEcdsaCsr(machineName);
 
             // 4. Bring up the .cai Jail WireGuard tunnel so the Jail mTLS cert matches the user row
@@ -250,27 +315,27 @@ public sealed class MtlsGatewayService : IDisposable
             return new DaemonIpcResponse { Success = false, ErrorMessage = ex.Message };
         }
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_MTLS_CAI_CSR_HANDOVER]
+    // ==========================================================================
 
+    // ==========================================================================
+    // [LANDMARK START: SECTION_MTLS_BUFFERED_REST_PROXY]
+    // Standard buffered JSON/REST IPC proxy (<= 12 MiB responses)
+    // ==========================================================================
     /// <summary>
     /// Proxies an authenticated or login HTTP request from userspace UI over the
     /// Daemon's pinned mTLS 1.3 channel. Enforces CWE-20 relative-path rules.
     /// </summary>
     public async Task<DaemonIpcResponse> ProxyMtlsRequestAsync(DaemonIpcRequest req, CancellationToken ct = default)
     {
-        string path = req.RelativePathAndQuery?.Trim() ?? string.Empty;
-        if (string.IsNullOrEmpty(path) ||
-            !path.StartsWith('/') ||
-            path.StartsWith("//", StringComparison.Ordinal) ||
-            path.Contains("..", StringComparison.Ordinal) ||
-            path.Contains('\r') ||
-            path.Contains('\n') ||
-            path.StartsWith("/api/v1/bootstrap/", StringComparison.OrdinalIgnoreCase))
+        if (!ValidateRelativeGatewayPath(req.RelativePathAndQuery, out string path, out string? pathErr))
         {
             return new DaemonIpcResponse
             {
                 Success = false,
                 HttpStatusCode = 400,
-                ErrorMessage = "CWE-20 Rejection: Disallowed or non-relative gateway path."
+                ErrorMessage = pathErr
             };
         }
 
@@ -361,7 +426,123 @@ public sealed class MtlsGatewayService : IDisposable
             };
         }
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_MTLS_BUFFERED_REST_PROXY]
+    // ==========================================================================
 
+    // ==========================================================================
+    // [LANDMARK START: SECTION_MTLS_UNBOUNDED_MEDIA_STREAM_OPEN]
+    // Zero-buffering Plane B mTLS 1.3 stream opener for OSVMS / CelAI VMS feeds,
+    // HTTP 206 Range archive scrubbing, and large stitched MP4 clip exports.
+    // ==========================================================================
+    /// <summary>
+    /// Opens an unbuffered upstream Plane B mTLS 1.3 response stream using
+    /// HttpCompletionOption.ResponseHeadersRead. Caller owns disposal of Response.
+    /// </summary>
+    public async Task<(HttpResponseMessage? Response, int ErrorStatusCode, string? ErrorMessage)> OpenUpstreamMediaStreamAsync(
+        string upstreamMethodStr,
+        string relativePathAndQuery,
+        string? bearerToken,
+        string? contentType,
+        byte[]? bodyBytes,
+        string? byteRangeHeader,
+        bool isSilentPoll,
+        bool headOnly,
+        CancellationToken ct = default)
+    {
+        if (!ValidateRelativeGatewayPath(relativePathAndQuery, out string path, out string? pathErr))
+        {
+            CtsDiagnostics.Warn("CTS-MTLS-STREAM", $"Rejected stream path: {pathErr}");
+            return (null, 400, pathErr);
+        }
+
+        string normMethod = upstreamMethodStr.Trim().ToUpperInvariant();
+        HttpMethod? method = headOnly && normMethod == "GET"
+            ? HttpMethod.Head
+            : normMethod switch
+            {
+                "GET"  => HttpMethod.Get,
+                "POST" => HttpMethod.Post,
+                _      => null
+            };
+
+        if (method == null)
+        {
+            return (null, 405, "CWE-20 Rejection: Media stream relay permits only GET or POST upstream methods.");
+        }
+
+        var (ready, err) = await EnsurePermanentChannelActiveAsync(ct).ConfigureAwait(false);
+        if (!ready || _streamingHttpClient == null)
+        {
+            return (null, 503, err ?? "mTLS streaming channel unavailable.");
+        }
+
+        MachineVaultState? vault = await _vaultService.GetStateAsync(ct).ConfigureAwait(false);
+        if (vault == null)
+        {
+            return (null, 503, "Machine vault unavailable.");
+        }
+
+        string targetUrl = $"{vault.PinnedGatewayInternalUrl}{path}";
+        var httpMsg = new HttpRequestMessage(method, targetUrl);
+
+        if (!string.IsNullOrWhiteSpace(bearerToken))
+        {
+            httpMsg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken.Trim());
+        }
+
+        if (isSilentPoll)
+        {
+            httpMsg.Headers.TryAddWithoutValidation("X-CTS-Silent-Poll", "true");
+        }
+
+        if (!string.IsNullOrWhiteSpace(byteRangeHeader))
+        {
+            if (!IsValidByteRangeHeader(byteRangeHeader))
+            {
+                httpMsg.Dispose();
+                CtsDiagnostics.Warn("CTS-MTLS-STREAM", $"CWE-20 Rejection: Malformed Range header '{byteRangeHeader}'.");
+                return (null, 400, "CWE-20 Rejection: Malformed HTTP Range header.");
+            }
+            httpMsg.Headers.TryAddWithoutValidation("Range", byteRangeHeader.Trim());
+        }
+
+        if (method == HttpMethod.Post && bodyBytes is { Length: > 0 })
+        {
+            httpMsg.Content = new ByteArrayContent(bodyBytes);
+            httpMsg.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(
+                string.IsNullOrWhiteSpace(contentType) ? "application/json" : contentType);
+        }
+
+        CtsDiagnostics.Trace("CTS-MTLS-STREAM",
+            $"Opening unbuffered mTLS stream: {method} {path} (range={byteRangeHeader ?? "none"})");
+
+        try
+        {
+            HttpResponseMessage resp = await _streamingHttpClient
+                .SendAsync(httpMsg, HttpCompletionOption.ResponseHeadersRead, ct)
+                .ConfigureAwait(false);
+
+            CtsDiagnostics.Trace("CTS-MTLS-STREAM",
+                $"Upstream stream headers received for {path}: HTTP {(int)resp.StatusCode} ({resp.Content.Headers.ContentType})");
+
+            return (resp, (int)resp.StatusCode, null);
+        }
+        catch (Exception ex)
+        {
+            httpMsg.Dispose();
+            _logger.LogWarning("[CTS-MTLS-STREAM] Failed opening stream ({Method} {Path}): {Msg}", method, path, ex.Message);
+            return (null, 502, $"Upstream mTLS stream error: {ex.Message}");
+        }
+    }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_MTLS_UNBOUNDED_MEDIA_STREAM_OPEN]
+    // ==========================================================================
+
+    // ==========================================================================
+    // [LANDMARK START: SECTION_MTLS_VAULT_STATUS_AND_PINNED_HANDLER]
+    // Vault status builder & Custom Root-CA pinned SocketsHttpHandler factory
+    // ==========================================================================
     public async Task<DaemonIpcResponse> BuildVaultStatusResponseAsync(CancellationToken ct = default)
     {
         MachineVaultState? vault = await _vaultService.GetStateAsync(ct).ConfigureAwait(false);
@@ -389,26 +570,32 @@ public sealed class MtlsGatewayService : IDisposable
         };
     }
 
-    // --------------------------------------------------------------------------
-    // CUSTOM ROOT-CA PINNED SOCKETS HTTP HANDLER BUILDER
-    // Ignores public OS CA stores completely; trusts ONLY the pinned CTS Root CA.
-    // --------------------------------------------------------------------------
     private async Task ResetPermanentHttpClientAsync(MachineVaultState vault, CancellationToken ct)
     {
         await _clientLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             _permanentHttpClient?.Dispose();
+            _streamingHttpClient?.Dispose();
             _permanentHandler?.Dispose();
             _activeClientCert?.Dispose();
 
             _activeClientCert = CaiCrypto.MaterialisePlatformMtlsCertificate(vault.ClientCertPem, vault.ClientPrivateKeyPem);
             _permanentHandler = BuildPinnedMtlsHandler(_activeClientCert, vault.PinnedRootCaPem, vault.PinnedRootCaSha256);
+
             _permanentHttpClient = new HttpClient(_permanentHandler, disposeHandler: false)
             {
                 Timeout = TimeSpan.FromSeconds(25)
             };
+
+            // Dedicated streaming client sharing the same pinned mTLS handler with infinite stream duration
+            _streamingHttpClient = new HttpClient(_permanentHandler, disposeHandler: false)
+            {
+                Timeout = Timeout.InfiniteTimeSpan
+            };
+
             _activeBoundCertSha256 = vault.ClientCertSha256;
+            CtsDiagnostics.Trace("CTS-MTLS", $"Pinned mTLS 1.3 pool bound to cert fingerprint {_activeBoundCertSha256}.");
         }
         finally
         {
@@ -428,6 +615,7 @@ public sealed class MtlsGatewayService : IDisposable
         // so non-idempotent POST requests do not hit half-closed pooled TLS sockets.
         var handler = new SocketsHttpHandler
         {
+            UseProxy = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(2),
             ConnectTimeout = TimeSpan.FromSeconds(6)
@@ -468,8 +656,12 @@ public sealed class MtlsGatewayService : IDisposable
     public void Dispose()
     {
         _permanentHttpClient?.Dispose();
+        _streamingHttpClient?.Dispose();
         _permanentHandler?.Dispose();
         _activeClientCert?.Dispose();
         _clientLock.Dispose();
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_MTLS_VAULT_STATUS_AND_PINNED_HANDLER]
+    // ==========================================================================
 }

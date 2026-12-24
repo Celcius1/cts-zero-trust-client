@@ -8,6 +8,8 @@
 // ==============================================================================
 
 using System;
+using System.IO;
+using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -74,6 +76,7 @@ public sealed class DaemonGatewayClient
 
     public void ClearSession()
     {
+        bool hadActiveSession = !string.IsNullOrEmpty(_bearerToken);
         _bearerToken = string.Empty;
         CurrentUserId = string.Empty;
         CurrentUsername = string.Empty;
@@ -81,6 +84,11 @@ public sealed class DaemonGatewayClient
         CurrentTenancyId = "root";
         CurrentTenancyTier = "ROOT";
         IsServerOwner = false;
+
+        if (hadActiveSession)
+        {
+            _ = RevokeMediaStreamTicketAsync("*");
+        }
     }
     // ==========================================================================
     // [LANDMARK END: SECTION_GATEWAY_CLIENT_SESSION_SCOPE]
@@ -118,6 +126,180 @@ public sealed class DaemonGatewayClient
 
     public Task<GatewayApiResult> PostBinaryAsync(string relativePath, byte[] binaryPayload, string contentType = "application/octet-stream", CancellationToken ct = default) =>
         SendAsync("POST", relativePath, binaryPayload, contentType, false, false, ct);
+
+    // ==========================================================================
+    // [LANDMARK START: SECTION_GATEWAY_MEDIA_STREAM_TICKETS]
+    // Loopback mTLS 1.3 media stream ticket minting, revocation & large-file streaming
+    // ==========================================================================
+    private static readonly HttpClient LoopbackStreamHttp = new(new SocketsHttpHandler
+    {
+        UseProxy = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+    })
+    {
+        Timeout = Timeout.InfiniteTimeSpan
+    };
+
+    public sealed class MediaStreamLease
+    {
+        public bool Success { get; init; }
+        public string TicketId { get; init; } = string.Empty;
+        public string LoopbackUrl { get; init; } = string.Empty;
+        public string? ErrorMessage { get; init; }
+    }
+
+    /// <summary>
+    /// Mints a RAM-only 256-bit loopback media stream ticket inside the Privileged Daemon
+    /// so host LibVLC can stream live fMP4 or HTTP 206 Range archive feeds over mTLS 1.3.
+    /// </summary>
+    public async Task<MediaStreamLease> MintMediaStreamAsync(
+        string relativePathAndQuery,
+        int leaseSeconds = 900,
+        bool silentPoll = false,
+        CancellationToken ct = default)
+    {
+        if (!IsAuthenticated)
+        {
+            return new MediaStreamLease { Success = false, ErrorMessage = "Not authenticated." };
+        }
+
+        CtsDiagnostics.Trace("CTS-UI-STREAM", $"Minting loopback media ticket for GET {relativePathAndQuery}...");
+
+        DaemonIpcResponse resp = await DaemonIpcTransport.SendToDaemonAsync(new DaemonIpcRequest
+        {
+            Operation = DaemonIpcOp.MintMediaStreamTicket,
+            HttpMethod = "GET",
+            RelativePathAndQuery = relativePathAndQuery,
+            BearerToken = _bearerToken,
+            IsSilentPoll = silentPoll,
+            MediaTicketLeaseSeconds = leaseSeconds
+        }, 10_000, ct).ConfigureAwait(false);
+
+        if (!resp.Success || string.IsNullOrWhiteSpace(resp.LoopbackStreamUrl))
+        {
+            return new MediaStreamLease
+            {
+                Success = false,
+                ErrorMessage = resp.ErrorMessage ?? "Failed minting loopback stream ticket."
+            };
+        }
+
+        return new MediaStreamLease
+        {
+            Success = true,
+            TicketId = resp.MediaTicketId ?? string.Empty,
+            LoopbackUrl = resp.LoopbackStreamUrl
+        };
+    }
+
+    public async Task RevokeMediaStreamTicketAsync(string? ticketId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(ticketId))
+        {
+            return;
+        }
+
+        try
+        {
+            await DaemonIpcTransport.SendToDaemonAsync(new DaemonIpcRequest
+            {
+                Operation = DaemonIpcOp.RevokeMediaStreamTicket,
+                MediaTicketId = ticketId
+            }, 5_000, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            CtsDiagnostics.Trace("CTS-UI-STREAM", $"Ticket revocation notice ({ticketId}): {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Streams arbitrarily large files (such as stitched OSVMS .mp4 archive clip exports)
+    /// directly to disk via a single-use loopback ticket, bypassing the 12 MiB IPC frame cap.
+    /// </summary>
+    public async Task<(bool Success, string? ErrorMessage)> DownloadLargeStreamToAsync(
+        string httpMethod,
+        string relativePathAndQuery,
+        object? jsonPayload,
+        Stream destinationStream,
+        Action<long>? onBytesCopied = null,
+        CancellationToken ct = default)
+    {
+        if (!IsAuthenticated)
+        {
+            return (false, "Operator session is not authenticated.");
+        }
+
+        string normMethod = httpMethod.Trim().ToUpperInvariant();
+        byte[]? bodyBytes = normMethod == "POST" && jsonPayload != null
+            ? JsonSerializer.SerializeToUtf8Bytes(jsonPayload)
+            : null;
+
+        DaemonIpcResponse ticketResp = await DaemonIpcTransport.SendToDaemonAsync(new DaemonIpcRequest
+        {
+            Operation = DaemonIpcOp.MintMediaStreamTicket,
+            HttpMethod = normMethod,
+            RelativePathAndQuery = relativePathAndQuery,
+            BearerToken = _bearerToken,
+            ContentType = "application/json",
+            BodyBytes = bodyBytes,
+            MediaTicketLeaseSeconds = 600
+        }, 15_000, ct).ConfigureAwait(false);
+
+        if (!ticketResp.Success || string.IsNullOrWhiteSpace(ticketResp.LoopbackStreamUrl))
+        {
+            return (false, ticketResp.ErrorMessage ?? "Could not mint download stream ticket.");
+        }
+
+        try
+        {
+            using HttpResponseMessage httpResp = await LoopbackStreamHttp
+                .GetAsync(ticketResp.LoopbackStreamUrl, HttpCompletionOption.ResponseHeadersRead, ct)
+                .ConfigureAwait(false);
+
+            if (!httpResp.IsSuccessStatusCode)
+            {
+                string errText = await httpResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                return (false, string.IsNullOrWhiteSpace(errText)
+                    ? $"Upstream server returned HTTP {(int)httpResp.StatusCode}."
+                    : errText);
+            }
+
+            await using Stream src = await httpResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            byte[] buffer = new byte[64 * 1024];
+            long totalCopied = 0;
+
+            while (true)
+            {
+                int read = await src.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
+                if (read <= 0)
+                {
+                    break;
+                }
+                await destinationStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                totalCopied += read;
+                onBytesCopied?.Invoke(totalCopied);
+            }
+
+            await destinationStream.FlushAsync(ct).ConfigureAwait(false);
+            CtsDiagnostics.Info("CTS-UI-STREAM", $"Streamed {totalCopied:N0} bytes to destination from {relativePathAndQuery}.");
+            return (true, null);
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Stream download interrupted: {ex.Message}");
+        }
+        finally
+        {
+            if (!string.IsNullOrEmpty(ticketResp.MediaTicketId))
+            {
+                await RevokeMediaStreamTicketAsync(ticketResp.MediaTicketId, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+    }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_GATEWAY_MEDIA_STREAM_TICKETS]
+    // ==========================================================================
 
     private async Task<GatewayApiResult> SendAsync(
         string method,

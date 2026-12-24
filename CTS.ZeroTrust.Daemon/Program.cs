@@ -68,7 +68,9 @@ IHost host = builder
         services.AddSingleton<WireGuardService>();
         services.AddSingleton<MtlsGatewayService>();
         services.AddSingleton<OsscAgentService>();
+        services.AddSingleton<LocalMediaRelayService>();
 
+        services.AddHostedService(sp => sp.GetRequiredService<LocalMediaRelayService>());
         services.AddHostedService(sp => sp.GetRequiredService<OsscAgentService>());
         services.AddHostedService<Worker>();
     })

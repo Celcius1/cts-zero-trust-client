@@ -7,6 +7,7 @@
 // and derivative works in accordance with AGPLv3 Section 7.
 // ==============================================================================
 
+using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Net.Sockets;
@@ -14,28 +15,39 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using CTS.ZeroTrust.Core;
 using CTS.ZeroTrust.Daemon.Services;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace CTS.ZeroTrust.Daemon;
 
 public sealed class Worker : BackgroundService
 {
+    // ==========================================================================
+    // [LANDMARK START: SECTION_WORKER_DEPENDENCIES_AND_ENTRY]
+    // Privileged Daemon IPC service host entry point
+    // ==========================================================================
     private readonly ILogger<Worker> _logger;
     private readonly WireGuardService _wgService;
     private readonly MtlsGatewayService _mtlsGateway;
     private readonly OsscAgentService _osscAgent;
+    private readonly LocalMediaRelayService _mediaRelay;
 
     public Worker(
         ILogger<Worker> logger,
         WireGuardService wgService,
         MtlsGatewayService mtlsGateway,
-        OsscAgentService osscAgent)
+        OsscAgentService osscAgent,
+        LocalMediaRelayService mediaRelay)
     {
         _logger = logger;
         _wgService = wgService;
         _mtlsGateway = mtlsGateway;
         _osscAgent = osscAgent;
+        _mediaRelay = mediaRelay;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -51,10 +63,14 @@ public sealed class Worker : BackgroundService
             await RunPosixUnixSocketLoopAsync(stoppingToken).ConfigureAwait(false);
         }
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_WORKER_DEPENDENCIES_AND_ENTRY]
+    // ==========================================================================
 
-    // --------------------------------------------------------------------------
-    // WINDOWS ACL-HARDENED NAMED PIPE SERVER (Blocks Remote SMB NetworkSid)
-    // --------------------------------------------------------------------------
+    // ==========================================================================
+    // [LANDMARK START: SECTION_WORKER_WINDOWS_NAMED_PIPE_SERVER]
+    // Windows ACL-hardened Named Pipe server (explicitly denies NetworkSid SMB)
+    // ==========================================================================
     private async Task RunWindowsNamedPipeLoopAsync(CancellationToken stoppingToken)
     {
         if (!OperatingSystem.IsWindows())
@@ -112,10 +128,14 @@ public sealed class Worker : BackgroundService
             }
         }
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_WORKER_WINDOWS_NAMED_PIPE_SERVER]
+    // ==========================================================================
 
-    // --------------------------------------------------------------------------
-    // LINUX & MACOS AF_UNIX DOMAIN SOCKET SERVER
-    // --------------------------------------------------------------------------
+    // ==========================================================================
+    // [LANDMARK START: SECTION_WORKER_POSIX_UNIX_SOCKET_SERVER]
+    // Gentoo Linux & macOS AF_UNIX domain socket server (/run/cts-zte/daemon.sock)
+    // ==========================================================================
     private async Task RunPosixUnixSocketLoopAsync(CancellationToken stoppingToken)
     {
         string sockPath = DaemonIpcTransport.GetUnixSocketPath();
@@ -173,10 +193,14 @@ public sealed class Worker : BackgroundService
             }
         }
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_WORKER_POSIX_UNIX_SOCKET_SERVER]
+    // ==========================================================================
 
-    // --------------------------------------------------------------------------
-    // REQUEST DISPATCHER
-    // --------------------------------------------------------------------------
+    // ==========================================================================
+    // [LANDMARK START: SECTION_WORKER_IPC_FRAME_DISPATCHER]
+    // Length-prefixed IPC frame reader, operation router & memory zero-wipe
+    // ==========================================================================
     private async Task HandleClientStreamAsync(Stream stream, bool ownsStream, CancellationToken ct)
     {
         byte[]? reqBytes = null;
@@ -246,11 +270,18 @@ public sealed class Worker : BackgroundService
             }
 
             case DaemonIpcOp.TearDownTunnel:
+                _mediaRelay.RevokeAllTickets();
                 await _wgService.TearDownAsync(ct).ConfigureAwait(false);
                 return await _mtlsGateway.BuildVaultStatusResponseAsync(ct).ConfigureAwait(false);
 
             case DaemonIpcOp.ProxyMtlsRequest:
                 return await _mtlsGateway.ProxyMtlsRequestAsync(req, ct).ConfigureAwait(false);
+
+            case DaemonIpcOp.MintMediaStreamTicket:
+                return _mediaRelay.MintTicket(req);
+
+            case DaemonIpcOp.RevokeMediaStreamTicket:
+                return _mediaRelay.RevokeTicket(req.MediaTicketId);
 
             default:
                 return new DaemonIpcResponse { Success = false, ErrorMessage = $"Unknown IPC operation '{req.Operation}'." };
@@ -259,7 +290,11 @@ public sealed class Worker : BackgroundService
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
+        _mediaRelay.RevokeAllTickets();
         await _wgService.TearDownAsync(cancellationToken).ConfigureAwait(false);
         await base.StopAsync(cancellationToken).ConfigureAwait(false);
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_WORKER_IPC_FRAME_DISPATCHER]
+    // ==========================================================================
 }

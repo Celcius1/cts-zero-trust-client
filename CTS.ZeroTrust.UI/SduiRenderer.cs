@@ -2617,18 +2617,14 @@ public sealed class SduiRenderer
             {
                 if (behaviour == "download_stream")
                 {
-                    GatewayApiResult res = await _api.GetAsync(action, false);
-                    if (res.IsSuccess && res.RawBytes.Length > 0)
+                    IStorageProvider? sp = TopLevel.GetTopLevel(btn)?.StorageProvider;
+                    if (sp != null)
                     {
-                        IStorageProvider? sp = TopLevel.GetTopLevel(btn)?.StorageProvider;
-                        if (sp != null)
+                        IStorageFile? outFile = await sp.SaveFilePickerAsync(new FilePickerSaveOptions { Title = label });
+                        if (outFile != null)
                         {
-                            IStorageFile? outFile = await sp.SaveFilePickerAsync(new FilePickerSaveOptions { Title = label });
-                            if (outFile != null)
-                            {
-                                await using Stream outStream = await outFile.OpenWriteAsync();
-                                await outStream.WriteAsync(res.RawBytes);
-                            }
+                            await using Stream outStream = await outFile.OpenWriteAsync();
+                            await _api.DownloadLargeStreamToAsync("GET", action, null, outStream);
                         }
                     }
                 }
@@ -2755,83 +2751,104 @@ public sealed class SduiRenderer
     }
 
     // ==========================================================================
-    // GROUP 4: MEDIA, DOCUMENTS, TERMINAL & 2-QR MOBILE KEYCHAIN PAIRING
+    // [LANDMARK START: SECTION_SDUI_MEDIA_STREAM_TILE_DISPATCHER]
+    // Supports single live/snapshot tiles, OSVMS Multi-Camera Live Matrix, and
+    // OSVMS Gapless 24-Hour Multi-Sync Archive Matrix without altering Core's
+    // 24-primitive Schema v3 contract.
     // ==========================================================================
     private Control BuildMediaStreamTile(JsonElement props)
     {
         string id = GetStr(props, "id", Guid.NewGuid().ToString("N"));
         string title = GetStr(props, "title", "Camera Stream");
-        string snapUrl = GetStr(props, "snapshot_endpoint", GetStr(props, "stream_endpoint"));
+        string protocol = GetStr(props, "protocol", "fmp4_live").Trim().ToLowerInvariant();
+        string streamUrl = GetStr(props, "stream_endpoint");
+        string snapUrl = GetStr(props, "snapshot_endpoint", streamUrl);
         string ptzPrefix = GetStr(props, "ptz_action_prefix");
 
-        var img = new Image { Height = 240, Stretch = Stretch.Uniform };
-        var status = new TextBlock { Text = "Awaiting frame...", FontSize = 11, Foreground = Brush.Parse("#94a3b8") };
-
-        async Task FetchSnapshotAsync(string? _)
+        // Mute live LibVLC sockets inside the SDUI Studio Dumb Preview Designer
+        if (IsInDesignMode)
         {
-            if (string.IsNullOrEmpty(snapUrl)) return;
-            GatewayApiResult res = await _api.GetAsync(snapUrl, true);
-            if (!res.IsSuccess || res.RawBytes.Length == 0) return;
-
-            try
+            return new Border
             {
-                byte[] imgBytes = res.ContentType.Contains("image/", StringComparison.OrdinalIgnoreCase)
-                    ? res.RawBytes
-                    : Convert.FromBase64String(DaemonGatewayClient.ExtractJsonField(res.BodyText, "image_b64") ?? string.Empty);
-
-                if (imgBytes.Length > 0)
+                Background = Brush.Parse("#141d2e"),
+                BorderBrush = Brush.Parse("#3f5bca"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(24),
+                MinHeight = protocol.Contains("matrix", StringComparison.Ordinal) ? 420 : 240,
+                Child = new StackPanel
                 {
-                    using var ms = new MemoryStream(imgBytes);
-                    var bmp = new Bitmap(ms);
-                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Spacing = 6,
+                    Children =
                     {
-                        img.Source = bmp;
-                        status.Text = $"Updated {DateTime.Now:HH:mm:ss}";
-                    });
+                        new TextBlock
+                        {
+                            Text = $"🎬 {title}  [{protocol}]",
+                            FontSize = 15,
+                            FontWeight = FontWeight.Bold,
+                            Foreground = Brush.Parse("#d4af37"),
+                            TextAlignment = TextAlignment.Center
+                        },
+                        new TextBlock
+                        {
+                            Text = $"Stream: {(string.IsNullOrEmpty(streamUrl) ? "—" : streamUrl)}  •  Snapshot: {(string.IsNullOrEmpty(snapUrl) ? "—" : snapUrl)}",
+                            FontSize = 11,
+                            FontFamily = new FontFamily("Consolas, Monospace"),
+                            Foreground = Brush.Parse("#94a3b8"),
+                            TextAlignment = TextAlignment.Center
+                        }
+                    }
                 }
-            }
-            catch { }
+            };
         }
 
-        _refreshTargets[id] = FetchSnapshotAsync;
-
-        var stack = new StackPanel { Spacing = 8 };
-        stack.Children.Add(new TextBlock { Text = title, FontWeight = FontWeight.Bold, Foreground = Brush.Parse("#d4af37") });
-        stack.Children.Add(new Border { Background = Brushes.Black, CornerRadius = new CornerRadius(6), Child = img });
-
-        var controlsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var snapBtn = new Button { Content = "Refresh Frame", Background = Brush.Parse("#334155"), Foreground = Brushes.White, FontSize = 12 };
-        snapBtn.Click += async (_, _) => await FetchSnapshotAsync(null);
-        controlsRow.Children.Add(snapBtn);
-
-        if (!string.IsNullOrEmpty(ptzPrefix))
+        // Mode 1: Full Multi-Camera Live Surveillance Matrix Wall
+        if (protocol == "osvms_live_matrix")
         {
-            foreach (string dir in new[] { "left", "up", "down", "right", "zoom_in" })
-            {
-                var ptzBtn = new Button { Content = dir.ToUpperInvariant(), FontSize = 11, Padding = new Thickness(6, 4) };
-                ptzBtn.Click += async (_, _) =>
-                {
-                    await _api.PostJsonAsync($"{ptzPrefix.TrimEnd('/')}/{dir}", new { });
-                    await FetchSnapshotAsync(null);
-                };
-                controlsRow.Children.Add(ptzBtn);
-            }
+            string camsEp = GetStr(props, "cameras_endpoint", string.IsNullOrEmpty(streamUrl) ? "/api/osvms/cameras" : streamUrl);
+            string livePref = GetStr(props, "live_stream_prefix", "/api/osvms/streams/live");
+            string snapPref = GetStr(props, "snapshot_prefix", "/api/osvms/cameras");
+
+            var liveMatrix = new OsvmsLiveMatrixControl(_api, camsEp, livePref, snapPref);
+            _refreshTargets[id] = _ => liveMatrix.ReloadCameraInventoryAsync();
+            return liveMatrix;
         }
-        controlsRow.Children.Add(status);
-        stack.Children.Add(controlsRow);
 
-        var card = new Border
+        // Mode 2: Multi-Sync 24-Hour Zoomable Gapless Archive Matrix & MP4 Exporter
+        if (protocol == "osvms_archive_matrix")
         {
-            Background = Brush.Parse("#1e293b"),
-            BorderBrush = Brush.Parse("#334155"),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(14),
-            Child = stack
+            string camsEp = GetStr(props, "cameras_endpoint", "/api/osvms/cameras");
+            string archPref = GetStr(props, "archive_prefix", string.IsNullOrEmpty(streamUrl) ? "/api/osvms/archive" : streamUrl);
+            return new OsvmsArchiveMatrixControl(_api, camsEp, archPref);
+        }
+
+        // Mode 3: Single Camera Tile (BYO-LibVLC Live Video with Snapshot Fallback & PTZ)
+        bool snapshotOnly = protocol == "snapshot" || string.IsNullOrWhiteSpace(streamUrl);
+        var singleTile = new OsvmsVideoTileControl(
+            _api,
+            id,
+            title,
+            subtitle: snapshotOnly ? "SNAPSHOT" : "LIVE mTLS",
+            streamEndpoint: streamUrl,
+            snapshotEndpoint: snapUrl,
+            isRecording: false,
+            renderWidth: 960,
+            renderHeight: 540,
+            cachingMs: 400,
+            preferSnapshotOnly: snapshotOnly,
+            ptzActionPrefix: ptzPrefix)
+        {
+            MinHeight = 260
         };
-        card.Loaded += async (_, _) => await FetchSnapshotAsync(null);
-        return card;
+
+        _refreshTargets[id] = _ => singleTile.ConnectOrRefreshAsync();
+        return singleTile;
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_SDUI_MEDIA_STREAM_TILE_DISPATCHER]
+    // ==========================================================================
 
     private Control BuildDocumentViewer(JsonElement props)
     {

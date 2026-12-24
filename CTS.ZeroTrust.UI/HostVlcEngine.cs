@@ -1,0 +1,1011 @@
+// ==============================================================================
+// CTS ZERO TRUST ENGINE - BYO-CODEC DUAL-ABI HOST LIBVLC (v3 & v4) VIDEO ENGINE
+// Copyright (C) 2026 Cel-Tech-Serv Pty Ltd (https://celtechserv.com)
+//
+// License: GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)
+// Attribution to Cel-Tech-Serv Pty Ltd must be preserved in all redistributions
+// and derivative works in accordance with AGPLv3 Section 7.
+// ==============================================================================
+// PATENT & SECURITY ARCHITECTURE:
+//   * Zero codec binaries are bundled or distributed with CTS Zero Trust Client.
+//   * Dynamically binds to the host operating system's installed VLC 3.x or 4.x
+//     shared library at runtime (/usr/lib64/libvlc.so.12 on Gentoo, VideoLAN
+//     Registry InstallDir on Windows) and falls back cleanly to native camera
+//     JPEG snapshots when no host codec engine is installed.
+//   * Streams strictly from CTS.ZeroTrust.Daemon's 127.0.0.1 loopback mTLS 1.3
+//     ticket relay so userspace video threads never touch mTLS private keys.
+// ==============================================================================
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
+using Avalonia.Threading;
+using CTS.ZeroTrust.Core;
+
+namespace CTS.ZeroTrust.UI;
+
+// ==============================================================================
+// [LANDMARK START: SECTION_HOST_VLC_DYNAMIC_ABI_BINDER]
+// Dual-ABI (LibVLC 3.x & LibVLC 4.x) NativeLibrary loader & singleton manager
+// ==============================================================================
+public static class HostVlcEngine
+{
+    [DllImport("libX11.so.6", EntryPoint = "XInitThreads")]
+    private static extern int PosixXInitThreads();
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetDllDirectory(string lpPathName);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate IntPtr VlcGetVersionFn();
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate IntPtr VlcNewFn(int argc, IntPtr[] argv);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void VlcReleaseFn(IntPtr instance);
+
+    // LibVLC 3.x: (inst, mrl) | LibVLC 4.x: (mrl)
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate IntPtr VlcMediaNewLocationV3Fn(IntPtr instance, [MarshalAs(UnmanagedType.LPUTF8Str)] string mrl);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate IntPtr VlcMediaNewLocationV4Fn([MarshalAs(UnmanagedType.LPUTF8Str)] string mrl);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void VlcMediaAddOptionFn(IntPtr media, [MarshalAs(UnmanagedType.LPUTF8Str)] string option);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void VlcMediaReleaseFn(IntPtr media);
+
+    // LibVLC 3.x: (media) | LibVLC 4.x: (inst, media, cbs, cbs_opaque)
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate IntPtr VlcPlayerNewFromMediaV3Fn(IntPtr media);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate IntPtr VlcPlayerNewFromMediaV4Fn(IntPtr instance, IntPtr media, IntPtr cbs, IntPtr cbsOpaque);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void VlcPlayerReleaseFn(IntPtr player);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int VlcPlayerPlayFn(IntPtr player);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void VlcPlayerSetPauseFn(IntPtr player, int doPause);
+
+    // LibVLC 3.x: void stop(mp) | LibVLC 4.x: int stop_async(mp)
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void VlcPlayerStopV3Fn(IntPtr player);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int VlcPlayerStopAsyncV4Fn(IntPtr player);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int VlcPlayerSetRateFn(IntPtr player, float rate);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate IntPtr VlcVideoLockCb(IntPtr opaque, IntPtr planes);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void VlcVideoUnlockCb(IntPtr opaque, IntPtr picture, IntPtr planes);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void VlcVideoDisplayCb(IntPtr opaque, IntPtr picture);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void VlcVideoSetCallbacksFn(
+        IntPtr player,
+        VlcVideoLockCb? lockCb,
+        VlcVideoUnlockCb? unlockCb,
+        VlcVideoDisplayCb? displayCb,
+        IntPtr opaque);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void VlcVideoSetFormatFn(
+        IntPtr player,
+        [MarshalAs(UnmanagedType.LPStr)] string chroma,
+        uint width,
+        uint height,
+        uint pitch);
+
+    private static readonly object InitLock = new();
+    private static bool _probed;
+    private static IntPtr _libHandle;
+    private static IntPtr _vlcInstance;
+
+    internal static int MajorVersion { get; private set; }
+    public static string VersionBanner { get; private set; } = "Not Probed";
+    public static string LoadedLibraryPath { get; private set; } = string.Empty;
+    public static bool IsAvailable => EnsureInitialised();
+
+    internal static VlcMediaNewLocationV3Fn? MediaNewLocationV3;
+    internal static VlcMediaNewLocationV4Fn? MediaNewLocationV4;
+    internal static VlcMediaAddOptionFn? MediaAddOption;
+    internal static VlcMediaReleaseFn? MediaRelease;
+    internal static VlcPlayerNewFromMediaV3Fn? PlayerNewFromMediaV3;
+    internal static VlcPlayerNewFromMediaV4Fn? PlayerNewFromMediaV4;
+    internal static VlcPlayerReleaseFn? PlayerRelease;
+    internal static VlcPlayerPlayFn? PlayerPlay;
+    internal static VlcPlayerSetPauseFn? PlayerSetPause;
+    internal static VlcPlayerStopV3Fn? PlayerStopV3;
+    internal static VlcPlayerStopAsyncV4Fn? PlayerStopAsyncV4;
+    internal static VlcPlayerSetRateFn? PlayerSetRate;
+    internal static VlcVideoSetCallbacksFn? VideoSetCallbacks;
+    internal static VlcVideoSetFormatFn? VideoSetFormat;
+    private static VlcReleaseFn? _vlcRelease;
+
+    /// <summary>
+    /// Must be invoked at process entry on Linux before Avalonia calls XOpenDisplay(),
+    /// satisfying LibVLC's Xlib multi-threading requirement on X11 desktops.
+    /// </summary>
+    public static void InitialisePosixX11ThreadsIfRequired()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        try
+        {
+            int rc = PosixXInitThreads();
+            CtsDiagnostics.Trace("CTS-VLC-X11", $"XInitThreads() initialised prior to XOpenDisplay (rc={rc}).");
+        }
+        catch (Exception ex)
+        {
+            CtsDiagnostics.Trace("CTS-VLC-X11", $"XInitThreads() skipped (Wayland or headless session): {ex.Message}");
+        }
+    }
+
+    public static bool EnsureInitialised()
+    {
+        if (_probed)
+        {
+            return _vlcInstance != IntPtr.Zero;
+        }
+
+        lock (InitLock)
+        {
+            if (_probed)
+            {
+                return _vlcInstance != IntPtr.Zero;
+            }
+            _probed = true;
+
+            try
+            {
+                if (!TryLoadHostLibVlc(out _libHandle, out string resolvedPath))
+                {
+                    VersionBanner = "Host VLC Not Installed (Snapshot Fallback Active)";
+                    CtsDiagnostics.Info("CTS-VLC", VersionBanner);
+                    return false;
+                }
+
+                LoadedLibraryPath = resolvedPath;
+
+                var getVer = Bind<VlcGetVersionFn>(_libHandle, "libvlc_get_version");
+                string rawVer = Marshal.PtrToStringAnsi(getVer()) ?? "Unknown";
+                VersionBanner = rawVer;
+
+                int dotIdx = rawVer.IndexOf('.');
+                if (dotIdx > 0 && int.TryParse(rawVer[..dotIdx], out int parsedMajor))
+                {
+                    MajorVersion = parsedMajor;
+                }
+                else
+                {
+                    MajorVersion = NativeLibrary.TryGetExport(_libHandle, "libvlc_media_player_stop_async", out _) ? 4 : 3;
+                }
+
+                var vlcNew = Bind<VlcNewFn>(_libHandle, "libvlc_new");
+                _vlcRelease = Bind<VlcReleaseFn>(_libHandle, "libvlc_release");
+                MediaAddOption = Bind<VlcMediaAddOptionFn>(_libHandle, "libvlc_media_add_option");
+                MediaRelease = Bind<VlcMediaReleaseFn>(_libHandle, "libvlc_media_release");
+                PlayerRelease = Bind<VlcPlayerReleaseFn>(_libHandle, "libvlc_media_player_release");
+                PlayerPlay = Bind<VlcPlayerPlayFn>(_libHandle, "libvlc_media_player_play");
+                PlayerSetPause = Bind<VlcPlayerSetPauseFn>(_libHandle, "libvlc_media_player_set_pause");
+                PlayerSetRate = Bind<VlcPlayerSetRateFn>(_libHandle, "libvlc_media_player_set_rate");
+                VideoSetCallbacks = Bind<VlcVideoSetCallbacksFn>(_libHandle, "libvlc_video_set_callbacks");
+                VideoSetFormat = Bind<VlcVideoSetFormatFn>(_libHandle, "libvlc_video_set_format");
+
+                if (MajorVersion >= 4)
+                {
+                    MediaNewLocationV4 = Bind<VlcMediaNewLocationV4Fn>(_libHandle, "libvlc_media_new_location");
+                    PlayerNewFromMediaV4 = Bind<VlcPlayerNewFromMediaV4Fn>(_libHandle, "libvlc_media_player_new_from_media");
+                    PlayerStopAsyncV4 = Bind<VlcPlayerStopAsyncV4Fn>(_libHandle, "libvlc_media_player_stop_async");
+                }
+                else
+                {
+                    MediaNewLocationV3 = Bind<VlcMediaNewLocationV3Fn>(_libHandle, "libvlc_media_new_location");
+                    PlayerNewFromMediaV3 = Bind<VlcPlayerNewFromMediaV3Fn>(_libHandle, "libvlc_media_player_new_from_media");
+                    PlayerStopV3 = Bind<VlcPlayerStopV3Fn>(_libHandle, "libvlc_media_player_stop");
+                }
+
+                string[] initArgs =
+                {
+                    "--no-osd",
+                    "--no-video-title-show",
+                    "--no-stats",
+                    "--no-sub-autodetect-file",
+                    "--quiet"
+                };
+
+                IntPtr[] nativeArgv = new IntPtr[initArgs.Length];
+                try
+                {
+                    for (int i = 0; i < initArgs.Length; i++)
+                    {
+                        nativeArgv[i] = Marshal.StringToCoTaskMemUTF8(initArgs[i]);
+                    }
+
+                    _vlcInstance = vlcNew(nativeArgv.Length, nativeArgv);
+                }
+                finally
+                {
+                    for (int i = 0; i < nativeArgv.Length; i++)
+                    {
+                        if (nativeArgv[i] != IntPtr.Zero)
+                        {
+                            Marshal.FreeCoTaskMem(nativeArgv[i]);
+                        }
+                    }
+                }
+
+                if (_vlcInstance == IntPtr.Zero)
+                {
+                    VersionBanner = $"Host LibVLC v{MajorVersion} found, but libvlc_new() returned NULL (check VLC plugins).";
+                    CtsDiagnostics.Warn("CTS-VLC", VersionBanner);
+                    return false;
+                }
+
+                CtsDiagnostics.Info("CTS-VLC",
+                    $"Initialised BYO-Codec Host LibVLC v{MajorVersion} ({rawVer}) from '{resolvedPath}'.");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                VersionBanner = $"Host LibVLC load error: {ex.Message}";
+                CtsDiagnostics.Warn("CTS-VLC", VersionBanner);
+                _vlcInstance = IntPtr.Zero;
+                return false;
+            }
+        }
+    }
+
+    internal static IntPtr CreateMediaFromLocation(string mrl)
+    {
+        if (_vlcInstance == IntPtr.Zero)
+        {
+            return IntPtr.Zero;
+        }
+        return MajorVersion >= 4
+            ? MediaNewLocationV4!(mrl)
+            : MediaNewLocationV3!(_vlcInstance, mrl);
+    }
+
+    internal static IntPtr CreatePlayerFromMedia(IntPtr media)
+    {
+        if (_vlcInstance == IntPtr.Zero || media == IntPtr.Zero)
+        {
+            return IntPtr.Zero;
+        }
+        return MajorVersion >= 4
+            ? PlayerNewFromMediaV4!(_vlcInstance, media, IntPtr.Zero, IntPtr.Zero)
+            : PlayerNewFromMediaV3!(media);
+    }
+
+    internal static void StopPlayer(IntPtr player)
+    {
+        if (player == IntPtr.Zero)
+        {
+            return;
+        }
+        if (MajorVersion >= 4)
+        {
+            PlayerStopAsyncV4!(player);
+        }
+        else
+        {
+            PlayerStopV3!(player);
+        }
+    }
+
+    public static void Shutdown()
+    {
+        lock (InitLock)
+        {
+            if (_vlcInstance != IntPtr.Zero && _vlcRelease != null)
+            {
+                CtsDiagnostics.Trace("CTS-VLC", "Releasing shared Host LibVLC instance...");
+                _vlcRelease(_vlcInstance);
+                _vlcInstance = IntPtr.Zero;
+            }
+        }
+    }
+
+    private static T Bind<T>(IntPtr lib, string exportName) where T : Delegate =>
+        Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(lib, exportName));
+
+    private static bool TryLoadHostLibVlc(out IntPtr handle, out string resolvedPath)
+    {
+        handle = IntPtr.Zero;
+        resolvedPath = string.Empty;
+
+        var candidates = new List<string>();
+
+        string? envOverride = Environment.GetEnvironmentVariable("CTS_VLC_LIB_PATH")?.Trim();
+        if (!string.IsNullOrEmpty(envOverride))
+        {
+            candidates.Add(envOverride);
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            string vlcDir = string.Empty;
+            try
+            {
+                using Microsoft.Win32.RegistryKey? key =
+                    Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\VideoLAN\VLC");
+                vlcDir = key?.GetValue("InstallDir") as string ?? string.Empty;
+            }
+            catch
+            {
+            }
+
+            if (string.IsNullOrWhiteSpace(vlcDir))
+            {
+                string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string defaultDir = Path.Combine(progFiles, "VideoLAN", "VLC");
+                if (Directory.Exists(defaultDir))
+                {
+                    vlcDir = defaultDir;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(vlcDir) && Directory.Exists(vlcDir))
+            {
+                SetDllDirectory(vlcDir);
+                string curPath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+                if (!curPath.Contains(vlcDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    Environment.SetEnvironmentVariable("PATH", $"{vlcDir};{curPath}");
+                }
+
+                // Pre-load libvlccore.dll from the same folder so Windows resolves plugins cleanly
+                string coreDll = Path.Combine(vlcDir, "libvlccore.dll");
+                if (File.Exists(coreDll))
+                {
+                    NativeLibrary.TryLoad(coreDll, out _);
+                }
+
+                candidates.Add(Path.Combine(vlcDir, "libvlc.dll"));
+            }
+
+            candidates.Add("libvlc.dll");
+        }
+        else if (OperatingSystem.IsMacOS())
+        {
+            candidates.Add("/Applications/VLC.app/Contents/MacOS/lib/libvlc.dylib");
+            candidates.Add("libvlc.dylib");
+        }
+        else
+        {
+            // Gentoo Linux (libvlc.so.12 / .so.5) & standard multiarch paths
+            candidates.Add("/usr/lib64/libvlc.so.12");
+            candidates.Add("/usr/lib64/libvlc.so.5");
+            candidates.Add("/usr/lib64/libvlc.so");
+            candidates.Add("/usr/lib/x86_64-linux-gnu/libvlc.so.12");
+            candidates.Add("/usr/lib/x86_64-linux-gnu/libvlc.so.5");
+            candidates.Add("libvlc.so.12");
+            candidates.Add("libvlc.so.5");
+            candidates.Add("libvlc.so");
+        }
+
+        foreach (string candidate in candidates)
+        {
+            CtsDiagnostics.Trace("CTS-VLC-PROBE", $"Probing host LibVLC candidate: '{candidate}'");
+            if (NativeLibrary.TryLoad(candidate, out handle) && handle != IntPtr.Zero)
+            {
+                resolvedPath = candidate;
+                return true;
+            }
+        }
+
+        return false;
+    }
+}
+// ==============================================================================
+// [LANDMARK END: SECTION_HOST_VLC_DYNAMIC_ABI_BINDER]
+// ==============================================================================
+
+// ==============================================================================
+// [LANDMARK START: SECTION_HOST_VLC_DOUBLE_BUFFERED_PLAYER_SESSION]
+// Lock-free UI frame blitter writing LibVLC RV32 frames into WriteableBitmap
+// ==============================================================================
+public sealed class HostVlcPlayerSession : IDisposable
+{
+    private readonly int _width;
+    private readonly int _height;
+    private readonly int _strideBytes;
+    private readonly int _totalBytes;
+    private readonly object _frameSync = new();
+
+    private readonly IntPtr _nativeDecodeBuffer;
+    private readonly byte[] _stagedFrameBytes;
+
+    // Pinned delegate references so .NET GC never collects active C callbacks
+    private readonly HostVlcEngine.VlcVideoLockCb _lockDelegate;
+    private readonly HostVlcEngine.VlcVideoUnlockCb _unlockDelegate;
+    private readonly HostVlcEngine.VlcVideoDisplayCb _displayDelegate;
+
+    private IntPtr _player;
+    private int _uiRenderQueued;
+    private int _disposed;
+    private bool _firstFrameSeen;
+
+    public WriteableBitmap TargetBitmap { get; }
+    public event Action? OnFrameUpdated;
+    public event Action? OnFirstFrameRendered;
+
+    public HostVlcPlayerSession(int renderWidth = 960, int renderHeight = 540)
+    {
+        _width = Math.Clamp(renderWidth, 160, 1920);
+        _height = Math.Clamp(renderHeight, 90, 1080);
+        _strideBytes = _width * 4;
+        _totalBytes = _strideBytes * _height;
+
+        _nativeDecodeBuffer = Marshal.AllocHGlobal(_totalBytes);
+        _stagedFrameBytes = new byte[_totalBytes];
+
+        // AlphaFormat.Opaque ensures Skia treats RV32 4th-byte 0x00 as 100% opaque BGRX
+        TargetBitmap = new WriteableBitmap(
+            new PixelSize(_width, _height),
+            new Vector(96, 96),
+            PixelFormat.Bgra8888,
+            AlphaFormat.Opaque);
+
+        _lockDelegate = OnVlcLockBuffer;
+        _unlockDelegate = OnVlcUnlockBuffer;
+        _displayDelegate = OnVlcDisplayFrame;
+    }
+
+    public bool StartLoopbackStream(
+        string loopbackUrl,
+        int networkCachingMs = 450,
+        bool muteAudio = true,
+        float initialRate = 1.0f)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !HostVlcEngine.IsAvailable)
+        {
+            return false;
+        }
+
+        Stop();
+        _firstFrameSeen = false;
+
+        IntPtr media = HostVlcEngine.CreateMediaFromLocation(loopbackUrl);
+        if (media == IntPtr.Zero)
+        {
+            CtsDiagnostics.Warn("CTS-VLC-SESSION", "libvlc_media_new_location returned NULL.");
+            return false;
+        }
+
+        try
+        {
+            HostVlcEngine.MediaAddOption!(media, $":network-caching={Math.Clamp(networkCachingMs, 100, 5000)}");
+            HostVlcEngine.MediaAddOption!(media, ":clock-jitter=0");
+            if (muteAudio)
+            {
+                HostVlcEngine.MediaAddOption!(media, ":no-audio");
+            }
+
+            _player = HostVlcEngine.CreatePlayerFromMedia(media);
+        }
+        finally
+        {
+            HostVlcEngine.MediaRelease!(media);
+        }
+
+        if (_player == IntPtr.Zero)
+        {
+            CtsDiagnostics.Warn("CTS-VLC-SESSION", "libvlc_media_player_new_from_media returned NULL.");
+            return false;
+        }
+
+        HostVlcEngine.VideoSetCallbacks!(_player, _lockDelegate, _unlockDelegate, _displayDelegate, IntPtr.Zero);
+        HostVlcEngine.VideoSetFormat!(_player, "RV32", (uint)_width, (uint)_height, (uint)_strideBytes);
+
+        int playRc = HostVlcEngine.PlayerPlay!(_player);
+        if (playRc != 0)
+        {
+            CtsDiagnostics.Warn("CTS-VLC-SESSION", $"libvlc_media_player_play failed (rc={playRc}).");
+            Stop();
+            return false;
+        }
+
+        if (Math.Abs(initialRate - 1.0f) > 0.01f)
+        {
+            HostVlcEngine.PlayerSetRate!(_player, initialRate);
+        }
+
+        return true;
+    }
+
+    public void SetPaused(bool paused)
+    {
+        IntPtr mp = _player;
+        if (mp != IntPtr.Zero && Volatile.Read(ref _disposed) == 0)
+        {
+            HostVlcEngine.PlayerSetPause!(mp, paused ? 1 : 0);
+        }
+    }
+
+    public void SetRate(float rate)
+    {
+        IntPtr mp = _player;
+        if (mp != IntPtr.Zero && Volatile.Read(ref _disposed) == 0)
+        {
+            HostVlcEngine.PlayerSetRate!(mp, Math.Clamp(rate, 0.25f, 8.0f));
+        }
+    }
+
+    public void Stop()
+    {
+        IntPtr mp = Interlocked.Exchange(ref _player, IntPtr.Zero);
+        if (mp != IntPtr.Zero)
+        {
+            HostVlcEngine.VideoSetCallbacks!(mp, null, null, null, IntPtr.Zero);
+            HostVlcEngine.StopPlayer(mp);
+            HostVlcEngine.PlayerRelease!(mp);
+        }
+    }
+
+    private IntPtr OnVlcLockBuffer(IntPtr opaque, IntPtr planes)
+    {
+        Marshal.WriteIntPtr(planes, 0, _nativeDecodeBuffer);
+        return IntPtr.Zero;
+    }
+
+    private void OnVlcUnlockBuffer(IntPtr opaque, IntPtr picture, IntPtr planes)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        lock (_frameSync)
+        {
+            Marshal.Copy(_nativeDecodeBuffer, _stagedFrameBytes, 0, _totalBytes);
+        }
+    }
+
+    private void OnVlcDisplayFrame(IntPtr opaque, IntPtr picture)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _uiRenderQueued, 1, 0) == 0)
+        {
+            Dispatcher.UIThread.Post(BlitStagedFrameToAvalonia);
+        }
+    }
+
+    private void BlitStagedFrameToAvalonia()
+    {
+        Interlocked.Exchange(ref _uiRenderQueued, 0);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        using (ILockedFramebuffer fb = TargetBitmap.Lock())
+        {
+            lock (_frameSync)
+            {
+                if (fb.RowBytes == _strideBytes)
+                {
+                    Marshal.Copy(_stagedFrameBytes, 0, fb.Address, _totalBytes);
+                }
+                else
+                {
+                    int copyRowBytes = Math.Min(_strideBytes, fb.RowBytes);
+                    for (int y = 0; y < _height; y++)
+                    {
+                        Marshal.Copy(
+                            _stagedFrameBytes,
+                            y * _strideBytes,
+                            IntPtr.Add(fb.Address, y * fb.RowBytes),
+                            copyRowBytes);
+                    }
+                }
+            }
+        }
+
+        if (!_firstFrameSeen)
+        {
+            _firstFrameSeen = true;
+            OnFirstFrameRendered?.Invoke();
+        }
+
+        OnFrameUpdated?.Invoke();
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        Stop();
+
+        if (_nativeDecodeBuffer != IntPtr.Zero)
+        {
+            Marshal.FreeHGlobal(_nativeDecodeBuffer);
+        }
+
+        TargetBitmap.Dispose();
+    }
+}
+// ==============================================================================
+// [LANDMARK END: SECTION_HOST_VLC_DOUBLE_BUFFERED_PLAYER_SESSION]
+// ==============================================================================
+
+// ==============================================================================
+// [LANDMARK START: SECTION_OSVMS_VIDEO_TILE_CONTROL]
+// Reusable Avalonia video tile supporting live/archive loopback streaming,
+// seamless multi-monitor tear-off re-attachment, HUD overlays & snapshot fallback
+// ==============================================================================
+public sealed class OsvmsVideoTileControl : Border
+{
+    private readonly DaemonGatewayClient _api;
+    private readonly Image _videoImage;
+    private readonly TextBlock _statusBadgeText;
+    private readonly Border _loadingOverlay;
+    private readonly int _renderWidth;
+    private readonly int _renderHeight;
+    private readonly int _cachingMs;
+
+    private HostVlcPlayerSession? _vlcSession;
+    private string _activeTicketId = string.Empty;
+    private string _streamEndpoint = string.Empty;
+    private string _snapshotEndpoint = string.Empty;
+    private bool _preferSnapshotOnly;
+    private bool _isAttachedToTree;
+    private float _currentRate = 1.0f;
+
+    public string CameraId { get; }
+    public string CameraTitle { get; }
+    public event Action<OsvmsVideoTileControl>? OnTileDoubleClicked;
+    public event Action? OnStreamFirstFrame;
+
+    public OsvmsVideoTileControl(
+        DaemonGatewayClient api,
+        string cameraId,
+        string title,
+        string subtitle,
+        string streamEndpoint,
+        string snapshotEndpoint,
+        bool isRecording = false,
+        int renderWidth = 854,
+        int renderHeight = 480,
+        int cachingMs = 450,
+        bool preferSnapshotOnly = false,
+        string? ptzActionPrefix = null)
+    {
+        _api = api;
+        CameraId = cameraId;
+        CameraTitle = title;
+        _streamEndpoint = streamEndpoint;
+        _snapshotEndpoint = snapshotEndpoint;
+        _renderWidth = renderWidth;
+        _renderHeight = renderHeight;
+        _cachingMs = cachingMs;
+        _preferSnapshotOnly = preferSnapshotOnly;
+
+        Background = Brushes.Black;
+        BorderBrush = Brush.Parse("#334155");
+        BorderThickness = new Thickness(1);
+        CornerRadius = new CornerRadius(6);
+        ClipToBounds = true;
+
+        _videoImage = new Image
+        {
+            Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch
+        };
+
+        _statusBadgeText = new TextBlock
+        {
+            Text = "CONNECTING...",
+            FontSize = 10,
+            FontWeight = FontWeight.Bold,
+            FontFamily = new FontFamily("Consolas, Monospace"),
+            Foreground = Brush.Parse("#d4af37")
+        };
+
+        _loadingOverlay = new Border
+        {
+            Background = Brush.Parse("#B0090e1a"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(14, 8),
+            Child = _statusBadgeText
+        };
+
+        var topLeftHud = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        topLeftHud.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 12,
+            FontWeight = FontWeight.Bold,
+            Foreground = Brushes.White,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+
+        if (!string.IsNullOrWhiteSpace(subtitle))
+        {
+            topLeftHud.Children.Add(new TextBlock
+            {
+                Text = subtitle,
+                FontSize = 10,
+                FontFamily = new FontFamily("Consolas, Monospace"),
+                Foreground = Brush.Parse("#94a3b8"),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+        }
+
+        if (isRecording)
+        {
+            topLeftHud.Children.Add(new Border
+            {
+                Background = Brush.Parse("#dc2626"),
+                CornerRadius = new CornerRadius(3),
+                Padding = new Thickness(5, 1),
+                Child = new TextBlock
+                {
+                    Text = "● REC",
+                    FontSize = 9,
+                    FontWeight = FontWeight.Black,
+                    Foreground = Brushes.White
+                }
+            });
+        }
+
+        var hudBanner = new Border
+        {
+            Background = Brush.Parse("#B8090e1a"),
+            BorderBrush = Brush.Parse("#334155"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(8, 4),
+            Margin = new Thickness(8),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            IsHitTestVisible = false,
+            Child = topLeftHud
+        };
+
+        var surfaceGrid = new Grid();
+        surfaceGrid.Children.Add(_videoImage);
+        surfaceGrid.Children.Add(_loadingOverlay);
+        surfaceGrid.Children.Add(hudBanner);
+
+        if (!string.IsNullOrWhiteSpace(ptzActionPrefix))
+        {
+            var ptzBar = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                Margin = new Thickness(8),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom
+            };
+
+            string cleanPtz = ptzActionPrefix.TrimEnd('/');
+            foreach (var (cmd, lbl) in new[]
+            {
+                ("left", "◀"),
+                ("up", "▲"),
+                ("down", "▼"),
+                ("right", "▶"),
+                ("zoom_in", "＋"),
+                ("zoom_out", "－")
+            })
+            {
+                var btn = new Button
+                {
+                    Content = lbl,
+                    FontSize = 11,
+                    Padding = new Thickness(7, 3),
+                    Background = Brush.Parse("#CC1e293b"),
+                    Foreground = Brushes.White
+                };
+                string capturedCmd = cmd;
+                btn.Click += async (_, _) =>
+                {
+                    await _api.PostJsonAsync($"{cleanPtz}/{capturedCmd}", new { });
+                    if (_preferSnapshotOnly || !HostVlcEngine.IsAvailable)
+                    {
+                        await RefreshSnapshotFallbackAsync();
+                    }
+                };
+                ptzBar.Children.Add(btn);
+            }
+            surfaceGrid.Children.Add(ptzBar);
+        }
+
+        Child = surfaceGrid;
+
+        PointerPressed += (_, e) =>
+        {
+            if (e.ClickCount == 2 && e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+            {
+                e.Handled = true;
+                OnTileDoubleClicked?.Invoke(this);
+            }
+        };
+
+        AttachedToVisualTree += async (_, _) =>
+        {
+            _isAttachedToTree = true;
+            if (!string.IsNullOrWhiteSpace(_streamEndpoint) || !string.IsNullOrWhiteSpace(_snapshotEndpoint))
+            {
+                await ConnectOrRefreshAsync();
+            }
+        };
+
+        DetachedFromVisualTree += async (_, _) =>
+        {
+            _isAttachedToTree = false;
+            await StopAndReleaseTicketAsync();
+        };
+    }
+
+    public async Task NavigateStreamAsync(string newRelativeStreamEndpoint, float playbackRate = 1.0f)
+    {
+        _streamEndpoint = newRelativeStreamEndpoint;
+        _currentRate = playbackRate;
+        if (_isAttachedToTree)
+        {
+            await ConnectOrRefreshAsync();
+        }
+    }
+
+    public void SetPaused(bool paused) => _vlcSession?.SetPaused(paused);
+
+    public void SetPlaybackRate(float rate)
+    {
+        _currentRate = rate;
+        _vlcSession?.SetRate(rate);
+    }
+
+    public async Task ConnectOrRefreshAsync()
+    {
+        await StopAndReleaseTicketAsync();
+
+        if (!_preferSnapshotOnly && !string.IsNullOrWhiteSpace(_streamEndpoint) && HostVlcEngine.IsAvailable)
+        {
+            _loadingOverlay.IsVisible = true;
+            _statusBadgeText.Text = "OPENING mTLS STREAM...";
+            _statusBadgeText.Foreground = Brush.Parse("#d4af37");
+
+            DaemonGatewayClient.MediaStreamLease lease = await _api.MintMediaStreamAsync(_streamEndpoint);
+            if (!lease.Success)
+            {
+                _statusBadgeText.Text = lease.ErrorMessage ?? "STREAM TICKET REJECTED";
+                _statusBadgeText.Foreground = Brush.Parse("#ef4444");
+                return;
+            }
+
+            _activeTicketId = lease.TicketId;
+            _vlcSession = new HostVlcPlayerSession(_renderWidth, _renderHeight);
+            _videoImage.Source = _vlcSession.TargetBitmap;
+
+            _vlcSession.OnFirstFrameRendered += () =>
+            {
+                _loadingOverlay.IsVisible = false;
+                OnStreamFirstFrame?.Invoke();
+            };
+            _vlcSession.OnFrameUpdated += () => _videoImage.InvalidateVisual();
+
+            bool started = _vlcSession.StartLoopbackStream(
+                lease.LoopbackUrl,
+                networkCachingMs: _cachingMs,
+                muteAudio: true,
+                initialRate: _currentRate);
+
+            if (!started)
+            {
+                _statusBadgeText.Text = "VLC STREAM INIT FAILED";
+                _statusBadgeText.Foreground = Brush.Parse("#ef4444");
+            }
+            return;
+        }
+
+        await RefreshSnapshotFallbackAsync();
+    }
+
+    public async Task RefreshSnapshotFallbackAsync()
+    {
+        string target = !string.IsNullOrWhiteSpace(_snapshotEndpoint) ? _snapshotEndpoint : _streamEndpoint;
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            _loadingOverlay.IsVisible = true;
+            _statusBadgeText.Text = "AWAITING FEED SELECTION";
+            _statusBadgeText.Foreground = Brush.Parse("#94a3b8");
+            return;
+        }
+
+        _loadingOverlay.IsVisible = true;
+        _statusBadgeText.Text = "FETCHING SNAPSHOT...";
+
+        GatewayApiResult res = await _api.GetAsync(target, silentPoll: true);
+        if (!res.IsSuccess || res.RawBytes.Length == 0)
+        {
+            _statusBadgeText.Text = $"OFFLINE (HTTP {res.StatusCode})";
+            _statusBadgeText.Foreground = Brush.Parse("#ef4444");
+            return;
+        }
+
+        try
+        {
+            byte[] imgBytes = res.ContentType.Contains("image/", StringComparison.OrdinalIgnoreCase)
+                ? res.RawBytes
+                : Convert.FromBase64String(DaemonGatewayClient.ExtractJsonField(res.BodyText, "image_b64") ?? string.Empty);
+
+            if (imgBytes.Length > 0)
+            {
+                using var ms = new MemoryStream(imgBytes);
+                var bmp = new Bitmap(ms);
+                _videoImage.Source = bmp;
+                _loadingOverlay.IsVisible = false;
+            }
+        }
+        catch (Exception ex)
+        {
+            _statusBadgeText.Text = "SNAPSHOT DECODE ERROR";
+            _statusBadgeText.Foreground = Brush.Parse("#ef4444");
+            CtsDiagnostics.Warn("CTS-VLC-SNAP", $"Snapshot fallback decode error: {ex.Message}");
+        }
+    }
+
+    public async Task StopAndReleaseTicketAsync()
+    {
+        if (_vlcSession != null)
+        {
+            _vlcSession.Dispose();
+            _vlcSession = null;
+            _videoImage.Source = null;
+        }
+
+        if (!string.IsNullOrEmpty(_activeTicketId))
+        {
+            string ticketToRevoke = _activeTicketId;
+            _activeTicketId = string.Empty;
+            await _api.RevokeMediaStreamTicketAsync(ticketToRevoke);
+        }
+    }
+}
+// ==============================================================================
+// [LANDMARK END: SECTION_OSVMS_VIDEO_TILE_CONTROL]
+// ==============================================================================

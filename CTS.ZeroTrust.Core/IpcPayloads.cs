@@ -21,16 +21,19 @@ using System.Threading.Tasks;
 namespace CTS.ZeroTrust.Core;
 
 // ==============================================================================
+// [LANDMARK START: SECTION_1_DAEMON_IPC_DTO_CONTRACTS]
 // SECTION 1: DAEMON IPC OPERATIONS & DATA TRANSFER OBJECTS
 // ==============================================================================
 public static class DaemonIpcOp
 {
-    public const string GetVaultStatus    = "get_vault_status";
-    public const string AdoptCai          = "adopt_cai";
-    public const string EnsureTunnelUp    = "ensure_tunnel_up";
-    public const string TearDownTunnel    = "teardown_tunnel";
-    public const string ProxyMtlsRequest  = "proxy_mtls_request";
-    public const string GetOsscStatus     = "get_ossc_status";
+    public const string GetVaultStatus          = "get_vault_status";
+    public const string AdoptCai                = "adopt_cai";
+    public const string EnsureTunnelUp          = "ensure_tunnel_up";
+    public const string TearDownTunnel          = "teardown_tunnel";
+    public const string ProxyMtlsRequest        = "proxy_mtls_request";
+    public const string GetOsscStatus           = "get_ossc_status";
+    public const string MintMediaStreamTicket   = "mint_media_stream_ticket";
+    public const string RevokeMediaStreamTicket = "revoke_media_stream_ticket";
 }
 
 public sealed class EnrolledOperatorSummary
@@ -49,7 +52,7 @@ public sealed class DaemonIpcRequest
     public string? UnlockSecret { get; set; }
     public string? OperatorDisplayName { get; set; }
 
-    // Populated for ProxyMtlsRequest (Relative gateway path ONLY - CWE-20 enforced)
+    // Populated for ProxyMtlsRequest & MintMediaStreamTicket (Relative gateway path ONLY - CWE-20 enforced)
     public string? HttpMethod { get; set; }
     public string? RelativePathAndQuery { get; set; }
     public string? BearerToken { get; set; }
@@ -57,6 +60,10 @@ public sealed class DaemonIpcRequest
     public byte[]? BodyBytes { get; set; }
     public bool IsSilentPoll { get; set; }
     public bool AllowEngineOverride { get; set; }
+
+    // Populated for MintMediaStreamTicket / RevokeMediaStreamTicket ("*" revokes all active tickets)
+    public string? MediaTicketId { get; set; }
+    public int? MediaTicketLeaseSeconds { get; set; }
 }
 
 public sealed class DaemonIpcResponse
@@ -80,10 +87,17 @@ public sealed class DaemonIpcResponse
     public byte[]? ResponseBodyBytes { get; set; }
     public int? RemainingTtlSeconds { get; set; }
 
+    // Loopback Media Stream Relay Fields (127.0.0.1:<ephemeral>/stream/<64-hex-ticket>)
+    public string? MediaTicketId { get; set; }
+    public string? LoopbackStreamUrl { get; set; }
+
     // OSSC (Open Source Secure Central) Agent Telemetry Summary
     public bool OsscAgentConnected { get; set; }
     public string? OsscStatusSummary { get; set; }
 }
+// ==============================================================================
+// [LANDMARK END: SECTION_1_DAEMON_IPC_DTO_CONTRACTS]
+// ==============================================================================
 
 // ==============================================================================
 // SECTION 2: LENGTH-PREFIXED FRAMING & CROSS-PLATFORM CLIENT BRIDGE
