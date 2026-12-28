@@ -39,6 +39,8 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<LocalProfileModel> _savedProfiles = new();
 
     private ulong _lastKnownStateVersion;
+    private bool _statePollInFlight;
+    private bool _adoptNextStateVersionSilently;
     private int _remainingTtlSeconds;
     private string? _pendingCaiBase64;
     private string? _pendingCaiLocalPath;
@@ -65,7 +67,7 @@ public partial class MainWindow : Window
         _api.OnSessionTerminated += HandleServerSessionTerminated;
 
         // 3-second silent state poller (sends X-CTS-Silent-Poll: true so idle TTL is NOT extended)
-        _syncTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        _syncTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         _syncTimer.Tick += async (_, _) => await PollServerStateVersionAsync();
 
         // 1-second local Dual-TTL visual countdown & client-side auto-logout guard
@@ -729,19 +731,20 @@ public partial class MainWindow : Window
 
     private async Task PollServerStateVersionAsync()
     {
-        if (!_api.IsAuthenticated)
+        if (!_api.IsAuthenticated || _statePollInFlight)
         {
             return;
         }
 
-        GatewayApiResult res = await _api.GetAsync("/api/v1/state", silentPoll: true);
-        if (!res.IsSuccess)
-        {
-            return;
-        }
-
+        _statePollInFlight = true;
         try
         {
+            GatewayApiResult res = await _api.GetAsync("/api/v1/state", silentPoll: true);
+            if (!res.IsSuccess)
+            {
+                return;
+            }
+
             using JsonDocument doc = JsonDocument.Parse(res.BodyText);
             if (!doc.RootElement.TryGetProperty("state_version", out JsonElement verProp))
             {
@@ -749,8 +752,9 @@ public partial class MainWindow : Window
             }
 
             ulong serverVer = verProp.GetUInt64();
-            if (_lastKnownStateVersion == 0)
+            if (_lastKnownStateVersion == 0 || _adoptNextStateVersionSilently)
             {
+                _adoptNextStateVersionSilently = false;
                 _lastKnownStateVersion = serverVer;
                 return;
             }
@@ -773,7 +777,13 @@ public partial class MainWindow : Window
                 }
             }
         }
-        catch { }
+        catch
+        {
+        }
+        finally
+        {
+            _statePollInFlight = false;
+        }
     }
 
     // ==========================================================================
@@ -951,8 +961,12 @@ public partial class MainWindow : Window
         Dispatcher.UIThread.Post(() => _sduiRenderer.RestoreSavedFloatingTabsForActiveApp());
     }
 
-    // Allows the Live Layout Designer Window's Publish button to hot-reload OSL in MainWindow immediately
-    public Task NotifyExternalLayoutPublishedAsync() => ReloadActiveInlineApplicationLayoutAsync();
+    // Allows the Live Layout Designer Window's Publish button to hot-reload the active app without a duplicate _syncTimer pass
+    public async Task NotifyExternalLayoutPublishedAsync()
+    {
+        _adoptNextStateVersionSilently = true;
+        await ReloadActiveInlineApplicationLayoutAsync();
+    }
 
     private async Task ReloadActiveInlineApplicationLayoutAsync()
     {

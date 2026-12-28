@@ -33,20 +33,20 @@ public sealed class Worker : BackgroundService
     private readonly ILogger<Worker> _logger;
     private readonly WireGuardService _wgService;
     private readonly MtlsGatewayService _mtlsGateway;
-    private readonly OsscAgentService _osscAgent;
+    private readonly EndpointTelemetryService _endpointTelemetry;
     private readonly LocalMediaRelayService _mediaRelay;
 
     public Worker(
         ILogger<Worker> logger,
         WireGuardService wgService,
         MtlsGatewayService mtlsGateway,
-        OsscAgentService osscAgent,
+        EndpointTelemetryService endpointTelemetry,
         LocalMediaRelayService mediaRelay)
     {
         _logger = logger;
         _wgService = wgService;
         _mtlsGateway = mtlsGateway;
-        _osscAgent = osscAgent;
+        _endpointTelemetry = endpointTelemetry;
         _mediaRelay = mediaRelay;
     }
 
@@ -213,8 +213,8 @@ public sealed class Worker : BackgroundService
                 ? new DaemonIpcResponse { Success = false, ErrorMessage = "Malformed IPC JSON request." }
                 : await DispatchRequestAsync(req, ct).ConfigureAwait(false);
 
-            resp.OsscAgentConnected = _osscAgent.IsConnected;
-            resp.OsscStatusSummary = _osscAgent.StatusSummary;
+            resp.EndpointAgentConnected = _endpointTelemetry.IsConnected;
+            resp.EndpointStatusSummary = _endpointTelemetry.StatusSummary;
 
             byte[] respBytes = JsonSerializer.SerializeToUtf8Bytes(resp);
             await DaemonIpcTransport.WriteFrameAsync(stream, respBytes, ct).ConfigureAwait(false);
@@ -243,6 +243,7 @@ public sealed class Worker : BackgroundService
         switch (req.Operation)
         {
             case DaemonIpcOp.GetVaultStatus:
+            case DaemonIpcOp.GetEndpointStatus:
             case DaemonIpcOp.GetOsscStatus:
                 return await _mtlsGateway.BuildVaultStatusResponseAsync(ct).ConfigureAwait(false);
 

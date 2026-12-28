@@ -31,7 +31,8 @@ public static class DaemonIpcOp
     public const string EnsureTunnelUp          = "ensure_tunnel_up";
     public const string TearDownTunnel          = "teardown_tunnel";
     public const string ProxyMtlsRequest        = "proxy_mtls_request";
-    public const string GetOsscStatus           = "get_ossc_status";
+    public const string GetEndpointStatus       = "get_endpoint_status";
+    public const string GetOsscStatus           = "get_ossc_status"; // Legacy wire alias
     public const string MintMediaStreamTicket   = "mint_media_stream_ticket";
     public const string RevokeMediaStreamTicket = "revoke_media_stream_ticket";
 }
@@ -91,9 +92,21 @@ public sealed class DaemonIpcResponse
     public string? MediaTicketId { get; set; }
     public string? LoopbackStreamUrl { get; set; }
 
-    // OSSC (Open Source Secure Central) Agent Telemetry Summary
-    public bool OsscAgentConnected { get; set; }
-    public string? OsscStatusSummary { get; set; }
+    // Agnostic Endpoint Keeper & Telemetry Summary (with legacy JSON compatibility aliases)
+    public bool EndpointAgentConnected { get; set; }
+    public string? EndpointStatusSummary { get; set; }
+
+    public bool OsscAgentConnected
+    {
+        get => EndpointAgentConnected;
+        set => EndpointAgentConnected = value;
+    }
+
+    public string? OsscStatusSummary
+    {
+        get => EndpointStatusSummary;
+        set => EndpointStatusSummary = value;
+    }
 }
 // ==============================================================================
 // [LANDMARK END: SECTION_1_DAEMON_IPC_DTO_CONTRACTS]

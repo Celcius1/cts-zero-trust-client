@@ -8,6 +8,8 @@
 // ==============================================================================
 
 using System;
+using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Net.Http;
 using System.Text;
@@ -84,6 +86,7 @@ public sealed class DaemonGatewayClient
         CurrentTenancyId = "root";
         CurrentTenancyTier = "ROOT";
         IsServerOwner = false;
+        InvalidateReadBurstCache();
 
         if (hadActiveSession)
         {
@@ -109,8 +112,123 @@ public sealed class DaemonGatewayClient
             OperatorDisplayName = displayName
         }, 45_000, ct);
 
-    public Task<GatewayApiResult> GetAsync(string relativePath, bool silentPoll = false, CancellationToken ct = default) =>
-        SendAsync("GET", relativePath, null, "application/json", silentPoll, false, ct);
+    // ==========================================================================
+    // [LANDMARK START: SECTION_GATEWAY_GET_COALESCING_AND_BURST_CACHE]
+    // Single-flight GET deduplication & 450ms mutation-invalidated burst cache
+    // Prevents multi-StatCard & multi-widget SDUI refreshes from tripping ZTE's
+    // 120 req/60s anti-scrape circuit breaker.
+    // ==========================================================================
+    private const long GetBurstCacheWindowMs = 450;
+
+    private sealed record CachedGetEntry(long TimestampMs, long MutationEpoch, GatewayApiResult Result);
+
+    private readonly object _getCoalesceLock = new();
+    private readonly Dictionary<string, Task<GatewayApiResult>> _inflightGets = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, CachedGetEntry> _recentGetCache = new(StringComparer.Ordinal);
+    private long _mutationEpoch;
+
+    public void InvalidateReadBurstCache()
+    {
+        Interlocked.Increment(ref _mutationEpoch);
+        _recentGetCache.Clear();
+        lock (_getCoalesceLock)
+        {
+            _inflightGets.Clear();
+        }
+    }
+
+    private static bool IsMutatingGetPath(string path) =>
+        path.Contains("/select-tree/", StringComparison.OrdinalIgnoreCase) ||
+        path.Contains("/coa/inspect", StringComparison.OrdinalIgnoreCase);
+
+    private static bool BypassGetCoalescing(string path) =>
+        string.IsNullOrWhiteSpace(path) ||
+        path.StartsWith("/api/v1/state", StringComparison.OrdinalIgnoreCase) ||
+        path.Contains("cb=", StringComparison.OrdinalIgnoreCase) ||
+        IsMutatingGetPath(path);
+
+    public Task<GatewayApiResult> GetAsync(string relativePath, bool silentPoll = false, CancellationToken ct = default)
+    {
+        string cleanKey = relativePath?.Trim() ?? string.Empty;
+        if (ct.CanBeCanceled || !IsAuthenticated || BypassGetCoalescing(cleanKey))
+        {
+            return SendAsync("GET", cleanKey, null, "application/json", silentPoll, false, ct);
+        }
+
+        long nowMs = Environment.TickCount64;
+        long curEpoch = Volatile.Read(ref _mutationEpoch);
+
+        if (_recentGetCache.TryGetValue(cleanKey, out CachedGetEntry? cached) &&
+            cached.MutationEpoch == curEpoch &&
+            (nowMs - cached.TimestampMs) <= GetBurstCacheWindowMs)
+        {
+            CtsDiagnostics.Trace("CTS-UI-COALESCE",
+                $"Reused fresh burst-cached GET {cleanKey} (age={nowMs - cached.TimestampMs}ms).");
+            return Task.FromResult(cached.Result);
+        }
+
+        Task<GatewayApiResult>? sharedTask;
+        bool joinedExisting = false;
+        lock (_getCoalesceLock)
+        {
+            if (_inflightGets.TryGetValue(cleanKey, out sharedTask))
+            {
+                joinedExisting = true;
+            }
+            else
+            {
+                long startEpoch = Volatile.Read(ref _mutationEpoch);
+                sharedTask = ExecuteCoalescedGetCoreAsync(cleanKey, silentPoll, startEpoch);
+                _inflightGets[cleanKey] = sharedTask;
+            }
+        }
+
+        if (joinedExisting)
+        {
+            CtsDiagnostics.Trace("CTS-UI-COALESCE", $"Joined concurrent in-flight GET {cleanKey}.");
+        }
+
+        return sharedTask!;
+    }
+
+    private async Task<GatewayApiResult> ExecuteCoalescedGetCoreAsync(
+        string cleanKey,
+        bool silentPoll,
+        long startEpoch)
+    {
+        try
+        {
+            GatewayApiResult res = await SendAsync(
+                "GET",
+                cleanKey,
+                null,
+                "application/json",
+                silentPoll,
+                false,
+                CancellationToken.None).ConfigureAwait(false);
+
+            if (res.IsSuccess &&
+                IsAuthenticated &&
+                res.RawBytes.Length <= 512 * 1024 &&
+                res.ContentType.Contains("json", StringComparison.OrdinalIgnoreCase) &&
+                Volatile.Read(ref _mutationEpoch) == startEpoch)
+            {
+                _recentGetCache[cleanKey] = new CachedGetEntry(Environment.TickCount64, startEpoch, res);
+            }
+
+            return res;
+        }
+        finally
+        {
+            lock (_getCoalesceLock)
+            {
+                _inflightGets.Remove(cleanKey);
+            }
+        }
+    }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_GATEWAY_GET_COALESCING_AND_BURST_CACHE]
+    // ==========================================================================
 
     public Task<GatewayApiResult> DeleteAsync(string relativePath, CancellationToken ct = default) =>
         SendAsync("DELETE", relativePath, null, "application/json", false, false, ct);
@@ -311,6 +429,11 @@ public sealed class DaemonGatewayClient
         CancellationToken ct)
     {
         CtsDiagnostics.Trace("CTS-UI-API", $"{method} {relativePath} (silent={silentPoll})");
+        bool isMutation = !method.Equals("GET", StringComparison.OrdinalIgnoreCase) || IsMutatingGetPath(relativePath);
+        if (isMutation)
+        {
+            InvalidateReadBurstCache();
+        }
 
         try
         {
@@ -327,6 +450,10 @@ public sealed class DaemonGatewayClient
             };
 
             DaemonIpcResponse ipcResp = await DaemonIpcTransport.SendToDaemonAsync(req, 30_000, ct).ConfigureAwait(false);
+            if (isMutation)
+            {
+                InvalidateReadBurstCache();
+            }
             if (!ipcResp.Success && ipcResp.HttpStatusCode == 0)
             {
                 return new GatewayApiResult

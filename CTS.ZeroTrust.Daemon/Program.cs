@@ -67,11 +67,11 @@ IHost host = builder
         services.AddSingleton<MachineVaultService>();
         services.AddSingleton<WireGuardService>();
         services.AddSingleton<MtlsGatewayService>();
-        services.AddSingleton<OsscAgentService>();
+        services.AddSingleton<EndpointTelemetryService>();
         services.AddSingleton<LocalMediaRelayService>();
 
         services.AddHostedService(sp => sp.GetRequiredService<LocalMediaRelayService>());
-        services.AddHostedService(sp => sp.GetRequiredService<OsscAgentService>());
+        services.AddHostedService(sp => sp.GetRequiredService<EndpointTelemetryService>());
         services.AddHostedService<Worker>();
     })
     .Build();
@@ -106,7 +106,7 @@ static async Task<int> RunHeadlessStatusProbeAsync()
     try
     {
         DaemonIpcResponse live = await DaemonIpcTransport.SendToDaemonAsync(
-            new DaemonIpcRequest { Operation = DaemonIpcOp.GetOsscStatus },
+            new DaemonIpcRequest { Operation = DaemonIpcOp.GetEndpointStatus },
             timeoutMs: 4_000);
 
         Console.WriteLine($"Daemon Service IPC  : ONLINE");
@@ -119,7 +119,7 @@ static async Task<int> RunHeadlessStatusProbeAsync()
             Console.WriteLine($"WireGuard Tunnel    : {(live.IsTunnelActive ? "ACTIVE & ROUTING" : "STANDBY / RECONNECTING")}");
             Console.WriteLine($"Pinned Gateway URL  : {live.LockedGatewayUrl}");
             Console.WriteLine($"Pinned Root CA Hash : {live.LockedRootCaSha256}");
-            Console.WriteLine($"OSSC Agent State    : {live.OsscStatusSummary ?? (live.OsscAgentConnected ? "Connected" : "Standby")}");
+            Console.WriteLine($"Endpoint Telemetry  : {live.EndpointStatusSummary ?? (live.EndpointAgentConnected ? "Connected" : "Standby")}");
             Console.WriteLine($"Enrolled Identities : {live.EnrolledOperators.Count}");
         }
         return 0;

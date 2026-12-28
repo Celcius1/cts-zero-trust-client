@@ -21,4 +21,5 @@ installer/Output/
 *.pem
 *.key
 *.pfx
-*.p12
+*.p12bin/
+obj/

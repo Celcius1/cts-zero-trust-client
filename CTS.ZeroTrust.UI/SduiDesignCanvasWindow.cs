@@ -1812,6 +1812,13 @@ public sealed class SduiLiveDesignerWindow : Window
         }
 
         // 4. Plain Click -> Select Widget & Sync Studio Property Inspector
+        if (string.Equals(active.NodeId, _selectedNodeId, StringComparison.OrdinalIgnoreCase))
+        {
+            CtsDiagnostics.Trace("CTS-SDUI-DESIGNER",
+                $"Skipped redundant /select POST for already-selected node '{active.NodeId}'.");
+            return;
+        }
+
         await ExecuteStudioPostAsync("/api/sdui-studio/select", new
         {
             node_id = active.NodeId,

@@ -14,6 +14,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 // [LANDMARK START: SECTION_SDUI_RENDERER_HEADER_AND_STATE]
 using Avalonia;
@@ -125,13 +126,148 @@ public sealed class SduiRenderer
         _activeDesignSelectEndpoint = string.Empty;
     }
 
-    public async Task RefreshAllComponentsAsync()
+    // ==========================================================================
+    // [LANDMARK START: SECTION_SDUI_COALESCED_PARALLEL_REFRESH_ENGINE]
+    // Batches overlapping RefreshAllComponentsAsync() triggers into a single
+    // parallel wave and defers detached background tabs until AttachedToVisualTree.
+    // ==========================================================================
+    private readonly object _refreshWaveLock = new();
+    private Task? _activeRefreshWaveTask;
+    private bool _trailingRefreshRequested;
+
+    private void RegisterRefreshTarget(
+        string id,
+        Control anchorControl,
+        Func<string?, Task> rawRefreshFn,
+        bool refreshWhenDetached = false)
     {
-        foreach (Func<string?, Task> refreshFn in _refreshTargets.Values.ToList())
+        if (IsInDesignMode || string.IsNullOrWhiteSpace(id))
+        {
+            return;
+        }
+
+        int staleWhileDetached = 0;
+        bool hasAttachedOnce = TopLevel.GetTopLevel(anchorControl) != null;
+
+        anchorControl.AttachedToVisualTree += async (_, _) =>
+        {
+            if (!hasAttachedOnce)
+            {
+                // Initial attach runs the control's own Loaded handler; clear any pre-attach stale flag
+                hasAttachedOnce = true;
+                Interlocked.Exchange(ref staleWhileDetached, 0);
+                return;
+            }
+
+            if (Interlocked.Exchange(ref staleWhileDetached, 0) == 1)
+            {
+                CtsDiagnostics.Trace("CTS-SDUI-REFRESH", $"Flushing deferred refresh for re-selected tab widget '{id}'.");
+                try
+                {
+                    await rawRefreshFn(null);
+                }
+                catch (Exception ex)
+                {
+                    CtsDiagnostics.Warn("CTS-SDUI-REFRESH", $"Deferred attach refresh warning ('{id}'): {ex.Message}");
+                }
+            }
+        };
+
+        _refreshTargets[id] = async filterArg =>
+        {
+            if (filterArg == null && !refreshWhenDetached && TopLevel.GetTopLevel(anchorControl) == null)
+            {
+                Volatile.Write(ref staleWhileDetached, 1);
+                CtsDiagnostics.Trace("CTS-SDUI-REFRESH", $"Skipped background GET for detached tab widget '{id}'.");
+                return;
+            }
+
+            Interlocked.Exchange(ref staleWhileDetached, 0);
+            await rawRefreshFn(filterArg);
+        };
+    }
+
+    public Task RefreshAllComponentsAsync()
+    {
+        lock (_refreshWaveLock)
+        {
+            if (_activeRefreshWaveTask != null)
+            {
+                _trailingRefreshRequested = true;
+                CtsDiagnostics.Trace("CTS-SDUI-REFRESH", "Merged overlapping RefreshAllComponentsAsync() into active wave.");
+                return _activeRefreshWaveTask;
+            }
+
+            _trailingRefreshRequested = false;
+            _activeRefreshWaveTask = RunCoalescedRefreshWaveAsync();
+            return _activeRefreshWaveTask;
+        }
+    }
+
+    private async Task RunCoalescedRefreshWaveAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                // 50ms batching window merges rapid consecutive triggers & enables single-flight GET sharing
+                await Task.Delay(50);
+
+                lock (_refreshWaveLock)
+                {
+                    _trailingRefreshRequested = false;
+                }
+
+                List<Func<string?, Task>> snapshot = await Dispatcher.UIThread.InvokeAsync(
+                    () => _refreshTargets.Values.ToList());
+
+                if (snapshot.Count > 0)
+                {
+                    CtsDiagnostics.Trace("CTS-SDUI-REFRESH",
+                        $"Running parallel SDUI refresh wave ({snapshot.Count} registered target(s))...");
+                    var tasks = new List<Task>(snapshot.Count);
+                    foreach (Func<string?, Task> refreshFn in snapshot)
+                    {
+                        tasks.Add(InvokeRefreshTargetSafeAsync(refreshFn));
+                    }
+                    await Task.WhenAll(tasks);
+                }
+
+                lock (_refreshWaveLock)
+                {
+                    if (!_trailingRefreshRequested)
+                    {
+                        _activeRefreshWaveTask = null;
+                        return;
+                    }
+                    _trailingRefreshRequested = false;
+                }
+            }
+        }
+        finally
+        {
+            lock (_refreshWaveLock)
+            {
+                _activeRefreshWaveTask = null;
+                _trailingRefreshRequested = false;
+            }
+        }
+    }
+
+    private static async Task InvokeRefreshTargetSafeAsync(Func<string?, Task> refreshFn)
+    {
+        try
         {
             await refreshFn(null);
         }
+        catch (Exception ex)
+        {
+            CtsDiagnostics.Warn("CTS-SDUI-REFRESH", $"Refresh target warning: {ex.Message}");
+        }
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_SDUI_COALESCED_PARALLEL_REFRESH_ENGINE]
+    // ==========================================================================
 
     private Window ResolveHostWindow(Control? sourceControl) =>
         (sourceControl != null ? TopLevel.GetTopLevel(sourceControl) as Window : null) ?? _ownerWindow;
@@ -431,7 +567,8 @@ public sealed class SduiRenderer
                 {
                     try
                     {
-                        if (e.GetCurrentPoint(hdrHitBox).Properties.IsLeftButtonPressed &&
+                        if (!isSelected &&
+                            e.GetCurrentPoint(hdrHitBox).Properties.IsLeftButtonPressed &&
                             !string.IsNullOrWhiteSpace(selectEndpoint))
                         {
                             await _api.PostJsonAsync(selectEndpoint, new { node_id = nodeId, component_type = "TabPanel" });
@@ -639,10 +776,7 @@ public sealed class SduiRenderer
             }
         }
 
-        if (!IsInDesignMode)
-        {
-            _refreshTargets[slotId] = ReloadSlotAsync;
-        }
+        RegisterRefreshTarget(slotId, dynamicSlot, ReloadSlotAsync, refreshWhenDetached: launchPublisherWindow);
 
         bool initialLoadDone = false;
         dynamicSlot.Loaded += async (_, _) =>
@@ -1267,7 +1401,13 @@ public sealed class SduiRenderer
             }
             SavedTabWindowPlacement placement = _layoutStore.ComputeTearOffPlacement(
                 _ownerWindow, reg.AppId, reg.TabKey, cursorDropScreenPoint: null, reg.TabIndex);
-            UndockTabIntoFloatingWindow(reg, placement);
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (reg.FloatingWindow == null)
+                {
+                    UndockTabIntoFloatingWindow(reg, placement);
+                }
+            });
         };
 
         // Cross-monitor drag-to-tear-off state machine
@@ -1346,7 +1486,13 @@ public sealed class SduiRenderer
 
                 SavedTabWindowPlacement placement = _layoutStore.ComputeTearOffPlacement(
                     _ownerWindow, reg.AppId, reg.TabKey, dropScreenPt, reg.TabIndex);
-                UndockTabIntoFloatingWindow(reg, placement);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (reg.FloatingWindow == null)
+                    {
+                        UndockTabIntoFloatingWindow(reg, placement);
+                    }
+                });
             }
         };
 
@@ -1370,37 +1516,52 @@ public sealed class SduiRenderer
             return;
         }
 
+        CtsDiagnostics.Trace("CTS-UI-MULTIMON",
+            $"Undocking tab '{reg.TabTitle}' ({reg.AppId}::{reg.TabKey}) to X:{placement.X} Y:{placement.Y} ({(int)placement.Width}x{(int)placement.Height})...");
+
         // 1. Detach live content from TabItem BEFORE attaching to floating window
         reg.DockedContentHost.Child = null;
         reg.TabItem.IsVisible = false;
         reg.RefreshDockedVisibilityState();
 
-        Action<KeyEventArgs>? keyForwarder = _ownerWindow is MainWindow mw
-            ? ke => mw.OnWindowKeyDown(reg.FloatingWindow, ke)
-            : null;
+        try
+        {
+            Action<KeyEventArgs>? keyForwarder = _ownerWindow is MainWindow mw
+                ? ke => mw.OnWindowKeyDown(reg.FloatingWindow, ke)
+                : null;
 
-        var floatWin = new SduiFloatingTabWindow(
-            _ownerWindow,
-            _layoutStore,
-            reg.AppId,
-            reg.AppTitle,
-            reg.TabKey,
-            reg.TabTitle,
-            placement,
-            reg.LiveBodyControl,
-            detachedControl =>
-            {
-                reg.FloatingWindow = null;
-                reg.DockedContentHost.Child = detachedControl ?? reg.LiveBodyControl;
-                reg.TabItem.IsVisible = true;
-                reg.RefreshDockedVisibilityState();
-                reg.ParentTabControl.SelectedItem = reg.TabItem;
-                CtsDiagnostics.Info("CTS-UI-MULTIMON", $"Re-docked tab '{reg.TabTitle}' into MainWindow.");
-            },
-            keyForwarder);
+            var floatWin = new SduiFloatingTabWindow(
+                _ownerWindow,
+                _layoutStore,
+                reg.AppId,
+                reg.AppTitle,
+                reg.TabKey,
+                reg.TabTitle,
+                placement,
+                reg.LiveBodyControl,
+                detachedControl =>
+                {
+                    reg.FloatingWindow = null;
+                    reg.DockedContentHost.Child = detachedControl ?? reg.LiveBodyControl;
+                    reg.TabItem.IsVisible = true;
+                    reg.RefreshDockedVisibilityState();
+                    reg.ParentTabControl.SelectedItem = reg.TabItem;
+                    CtsDiagnostics.Info("CTS-UI-MULTIMON", $"Re-docked tab '{reg.TabTitle}' into MainWindow.");
+                },
+                keyForwarder);
 
-        reg.FloatingWindow = floatWin;
-        floatWin.Show();
+            reg.FloatingWindow = floatWin;
+            floatWin.Show();
+        }
+        catch (Exception ex)
+        {
+            CtsDiagnostics.Error("CTS-UI-MULTIMON", $"Failed opening floating tab window '{reg.TabTitle}': {ex}");
+            reg.FloatingWindow = null;
+            reg.DockedContentHost.Child = reg.LiveBodyControl;
+            reg.TabItem.IsVisible = true;
+            reg.RefreshDockedVisibilityState();
+            reg.ParentTabControl.SelectedItem = reg.TabItem;
+        }
     }
     // ==========================================================================
     // [LANDMARK END: SECTION_TEAROFF_MULTIMON_TABS]
@@ -1581,7 +1742,7 @@ public sealed class SduiRenderer
 
         if (!inDesignCanvas)
         {
-            _refreshTargets[id] = LoadStatAsync;
+            RegisterRefreshTarget(id, valText, LoadStatAsync);
         }
 
         var stack = new StackPanel { Spacing = 6 };
@@ -1768,6 +1929,7 @@ public sealed class SduiRenderer
                         btnBar.Children.Add(inspectBtn);
                     }
 
+                    // [LANDMARK START: SECTION_DATAGRID_ROW_ACTION_MODAL_AND_DISPATCH]
                     foreach (JsonElement act in rowActions)
                     {
                         string lbl = GetStr(act, "label", "Action");
@@ -1775,6 +1937,9 @@ public sealed class SduiRenderer
                         string method = GetStr(act, "method", "POST");
                         string style = GetStr(act, "styleClass", "secondary");
                         bool confirm = GetBool(act, "requires_confirm", false);
+                        bool hasRowModal = act.TryGetProperty("form", out JsonElement rowForm) &&
+                                           rowForm.ValueKind == JsonValueKind.Object;
+                        JsonElement clonedAct = hasRowModal ? act.Clone() : default;
 
                         var actBtn = new Button
                         {
@@ -1789,10 +1954,17 @@ public sealed class SduiRenderer
                         {
                             actBtn.Click += async (_, _) =>
                             {
+                                Window hostWin = ResolveHostWindow(actBtn);
+                                if (hasRowModal)
+                                {
+                                    await OpenInterpolatedRowFormModalAsync(clonedAct, row, rowKey, hostWin);
+                                    return;
+                                }
+
                                 string resolvedUrl = InterpolateRowTemplate(tmpl, row, rowKey);
                                 if (confirm)
                                 {
-                                    bool ok = await ShowConfirmDialogAsync(lbl, $"Confirm '{lbl}' on selected record?", ResolveHostWindow(actBtn));
+                                    bool ok = await ShowConfirmDialogAsync(lbl, $"Confirm '{lbl}' on selected record?", hostWin);
                                     if (!ok) return;
                                 }
                                 await _api.SendRawJsonAsync(method, resolvedUrl, "{}");
@@ -1801,6 +1973,7 @@ public sealed class SduiRenderer
                         }
                         btnBar.Children.Add(actBtn);
                     }
+                    // [LANDMARK END: SECTION_DATAGRID_ROW_ACTION_MODAL_AND_DISPATCH]
                     // [LANDMARK END: SECTION_DATAGRID_ROW_ACTION_DISPATCH]
 
                     return btnBar;
@@ -1878,7 +2051,24 @@ public sealed class SduiRenderer
         {
             filterBox.TextChanged += (_, _) => ApplyFilter(filterBox.Text);
             refreshBtn.Click += async (_, _) => await FetchGridDataAsync(null);
-            _refreshTargets[gridId] = FetchGridDataAsync;
+            RegisterRefreshTarget(gridId, grid, FetchGridDataAsync);
+        }
+
+        JsonElement? defaultClickAction = rowActions
+            .Cast<JsonElement?>()
+            .FirstOrDefault(a => a.HasValue && GetBool(a.Value, "is_default_row_click", false));
+
+        if (!inDesignCanvas && defaultClickAction.HasValue)
+        {
+            JsonElement capturedDefaultAct = defaultClickAction.Value.Clone();
+            grid.DoubleTapped += async (_, _) =>
+            {
+                if (grid.SelectedItem is Dictionary<string, string> selRow &&
+                    capturedDefaultAct.TryGetProperty("form", out _))
+                {
+                    await OpenInterpolatedRowFormModalAsync(capturedDefaultAct, selRow, rowKey, ResolveHostWindow(grid));
+                }
+            };
         }
 
         grid.Loaded += async (_, _) => await FetchGridDataAsync(null);
@@ -1952,7 +2142,7 @@ public sealed class SduiRenderer
             catch { }
         }
 
-        _refreshTargets[id] = LoadKvAsync;
+        RegisterRefreshTarget(id, rowsStack, LoadKvAsync);
         var card = new Border
         {
             Background = Brush.Parse("#1e293b"),
@@ -2070,7 +2260,7 @@ public sealed class SduiRenderer
             catch { }
         }
 
-        _refreshTargets[id] = LoadTreeAsync;
+        RegisterRefreshTarget(id, tree, LoadTreeAsync);
         tree.Loaded += async (_, _) => await LoadTreeAsync(null);
         return tree;
     }
@@ -2148,7 +2338,7 @@ public sealed class SduiRenderer
             catch { }
         }
 
-        _refreshTargets[id] = LoadFeedAsync;
+        RegisterRefreshTarget(id, listStack, LoadFeedAsync);
         var scroll = new ScrollViewer
         {
             MaxHeight = 420,
@@ -2263,7 +2453,7 @@ public sealed class SduiRenderer
             catch { }
         }
 
-        _refreshTargets[id] = LoadChartAsync;
+        RegisterRefreshTarget(id, chartArea, LoadChartAsync);
         var container = new StackPanel { Spacing = 10 };
         container.Children.Add(new TextBlock { Text = title, FontWeight = FontWeight.Bold, FontSize = 15, Foreground = Brush.Parse("#d4af37") });
         container.Children.Add(chartArea);
@@ -2375,7 +2565,7 @@ public sealed class SduiRenderer
                             }
                         }
                         cb.ItemsSource = items;
-                        if (items.Count > 0) cb.SelectedIndex = 0;
+                        SelectMatchingComboItem(cb, items, defaultVal);
 
                         string dynEndpoint = GetStr(field, "options_endpoint");
                         if (!string.IsNullOrEmpty(dynEndpoint))
@@ -2398,7 +2588,7 @@ public sealed class SduiRenderer
                                     await Dispatcher.UIThread.InvokeAsync(() =>
                                     {
                                         cb.ItemsSource = dynItems;
-                                        if (dynItems.Count > 0) cb.SelectedIndex = 0;
+                                        SelectMatchingComboItem(cb, dynItems, defaultVal);
                                     });
                                 }
                                 catch { }
@@ -2752,18 +2942,43 @@ public sealed class SduiRenderer
 
     // ==========================================================================
     // [LANDMARK START: SECTION_SDUI_MEDIA_STREAM_TILE_DISPATCHER]
-    // Supports single live/snapshot tiles, OSVMS Multi-Camera Live Matrix, and
-    // OSVMS Gapless 24-Hour Multi-Sync Archive Matrix without altering Core's
-    // 24-primitive Schema v3 contract.
+    // Agnostic MediaStreamTile dispatcher supporting single mTLS stream/snapshot
+    // tiles, Multi-Endpoint Live Stream Matrix walls, and Gapless 24-Hour Archive
+    // Scrubbers across OSVMS, Open Source Secure Central (OSSC), and ZTE modules.
     // ==========================================================================
+    private static string DeriveModuleApiPrefix(string endpointHint, string activeAppId)
+    {
+        if (!string.IsNullOrWhiteSpace(endpointHint))
+        {
+            string trimmed = endpointHint.Trim();
+            int qIdx = trimmed.IndexOf('?');
+            if (qIdx >= 0)
+            {
+                trimmed = trimmed[..qIdx];
+            }
+
+            if (trimmed.StartsWith("/api/", StringComparison.OrdinalIgnoreCase))
+            {
+                int thirdSlash = trimmed.IndexOf('/', 5);
+                return thirdSlash > 5 ? trimmed[..thirdSlash] : trimmed.TrimEnd('/');
+            }
+        }
+
+        string cleanApp = string.IsNullOrWhiteSpace(activeAppId)
+            ? "stream"
+            : activeAppId.Trim().ToLowerInvariant();
+        return $"/api/{cleanApp}";
+    }
+
     private Control BuildMediaStreamTile(JsonElement props)
     {
         string id = GetStr(props, "id", Guid.NewGuid().ToString("N"));
-        string title = GetStr(props, "title", "Camera Stream");
+        string title = GetStr(props, "title", "Media Stream");
         string protocol = GetStr(props, "protocol", "fmp4_live").Trim().ToLowerInvariant();
         string streamUrl = GetStr(props, "stream_endpoint");
-        string snapUrl = GetStr(props, "snapshot_endpoint", streamUrl);
-        string ptzPrefix = GetStr(props, "ptz_action_prefix");
+        string rawSnapProp = GetStr(props, "snapshot_endpoint");
+        string snapUrl = string.IsNullOrWhiteSpace(rawSnapProp) ? streamUrl : rawSnapProp;
+        string ctrlPrefix = GetStr(props, "control_action_prefix", GetStr(props, "ptz_action_prefix"));
 
         // Mute live LibVLC sockets inside the SDUI Studio Dumb Preview Designer
         if (IsInDesignMode)
@@ -2804,29 +3019,50 @@ public sealed class SduiRenderer
             };
         }
 
-        // Mode 1: Full Multi-Camera Live Surveillance Matrix Wall
-        if (protocol == "osvms_live_matrix")
+        // Mode 1: Agnostic Multi-Source Live Stream Matrix Wall (OSVMS + OSSC)
+        if (protocol is "live_matrix" or "sdui_live_matrix" or "osvms_live_matrix")
         {
-            string camsEp = GetStr(props, "cameras_endpoint", string.IsNullOrEmpty(streamUrl) ? "/api/osvms/cameras" : streamUrl);
-            string livePref = GetStr(props, "live_stream_prefix", "/api/osvms/streams/live");
-            string snapPref = GetStr(props, "snapshot_prefix", "/api/osvms/cameras");
+            string modPfx = DeriveModuleApiPrefix(streamUrl, _activeAppId);
+            string defaultInv = protocol == "osvms_live_matrix" ? $"{modPfx}/cameras" : $"{modPfx}/sources";
+            string invEp = GetStr(
+                props,
+                "inventory_endpoint",
+                GetStr(props, "cameras_endpoint", string.IsNullOrWhiteSpace(streamUrl) ? defaultInv : streamUrl));
+            string livePref = GetStr(props, "live_stream_prefix", $"{modPfx}/streams/live");
+            string snapPref = GetStr(props, "snapshot_prefix", string.IsNullOrWhiteSpace(rawSnapProp) ? invEp : rawSnapProp);
 
-            var liveMatrix = new OsvmsLiveMatrixControl(_api, camsEp, livePref, snapPref);
-            _refreshTargets[id] = _ => liveMatrix.ReloadCameraInventoryAsync();
+            var liveMatrix = new SduiLiveStreamMatrixControl(_api, invEp, livePref, snapPref, title);
+            RegisterRefreshTarget(id, liveMatrix, _ => liveMatrix.ReloadStreamInventoryAsync());
             return liveMatrix;
         }
 
-        // Mode 2: Multi-Sync 24-Hour Zoomable Gapless Archive Matrix & MP4 Exporter
-        if (protocol == "osvms_archive_matrix")
+        // Mode 2: Agnostic Multi-Sync 24-Hour Zoomable Gapless Archive Matrix & MP4 Exporter
+        if (protocol is "archive_matrix" or "sdui_archive_matrix" or "osvms_archive_matrix")
         {
-            string camsEp = GetStr(props, "cameras_endpoint", "/api/osvms/cameras");
-            string archPref = GetStr(props, "archive_prefix", string.IsNullOrEmpty(streamUrl) ? "/api/osvms/archive" : streamUrl);
-            return new OsvmsArchiveMatrixControl(_api, camsEp, archPref);
+            string modPfx = DeriveModuleApiPrefix(streamUrl, _activeAppId);
+            string defaultInv = protocol == "osvms_archive_matrix" ? $"{modPfx}/cameras" : $"{modPfx}/sources";
+            string fallbackInv = !string.IsNullOrWhiteSpace(rawSnapProp) &&
+                                 !rawSnapProp.Equals(streamUrl, StringComparison.OrdinalIgnoreCase)
+                ? rawSnapProp
+                : defaultInv;
+            string invEp = GetStr(
+                props,
+                "inventory_endpoint",
+                GetStr(props, "cameras_endpoint", fallbackInv));
+            string archPref = GetStr(
+                props,
+                "archive_prefix",
+                string.IsNullOrWhiteSpace(streamUrl) ? $"{modPfx}/archive" : streamUrl);
+            string exportPrefix = string.IsNullOrWhiteSpace(_activeAppId)
+                ? "CTS"
+                : _activeAppId.Trim().ToUpperInvariant();
+
+            return new SduiArchiveMatrixControl(_api, invEp, archPref, exportPrefix);
         }
 
-        // Mode 3: Single Camera Tile (BYO-LibVLC Live Video with Snapshot Fallback & PTZ)
-        bool snapshotOnly = protocol == "snapshot" || string.IsNullOrWhiteSpace(streamUrl);
-        var singleTile = new OsvmsVideoTileControl(
+        // Mode 3: Single Stream Tile (BYO-LibVLC Live Video with Snapshot Fallback & Control Bar)
+        bool snapshotOnly = protocol is "snapshot" or "snapshot_poll" || string.IsNullOrWhiteSpace(streamUrl);
+        var singleTile = new CtsStreamTileControl(
             _api,
             id,
             title,
@@ -2838,12 +3074,12 @@ public sealed class SduiRenderer
             renderHeight: 540,
             cachingMs: 400,
             preferSnapshotOnly: snapshotOnly,
-            ptzActionPrefix: ptzPrefix)
+            controlActionPrefix: ctrlPrefix)
         {
             MinHeight = 260
         };
 
-        _refreshTargets[id] = _ => singleTile.ConnectOrRefreshAsync();
+        RegisterRefreshTarget(id, singleTile, _ => singleTile.ConnectOrRefreshAsync());
         return singleTile;
     }
     // ==========================================================================
@@ -3058,7 +3294,7 @@ public sealed class SduiRenderer
             catch { }
         }
 
-        _refreshTargets[id] = RefreshQrAsync;
+        RegisterRefreshTarget(id, contentHost, RefreshQrAsync);
 
         var outer = new StackPanel { Spacing = 8 };
         outer.Children.Add(new TextBlock { Text = title, FontWeight = FontWeight.Bold, Foreground = Brush.Parse("#d4af37"), TextAlignment = TextAlignment.Center });
@@ -3722,6 +3958,149 @@ public sealed class SduiRenderer
             "muted"     => Brush.Parse("#475569"),
             _           => Brush.Parse("#007b5f")
         };
+
+    // ==========================================================================
+    // [LANDMARK START: SECTION_ROW_MODAL_INTERPOLATION_HELPERS]
+    // Pre-fills ActionForm modals from clicked DataGrid rows (CWE-20 JSON-safe)
+    // ==========================================================================
+    private static void SelectMatchingComboItem(ComboBox cb, IReadOnlyList<ComboBoxItem> items, string desiredValue)
+    {
+        if (items.Count == 0) return;
+        if (!string.IsNullOrWhiteSpace(desiredValue))
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                string tagStr = items[i].Tag?.ToString() ?? string.Empty;
+                string contentStr = items[i].Content?.ToString() ?? string.Empty;
+                if (tagStr.Equals(desiredValue, StringComparison.OrdinalIgnoreCase) ||
+                    contentStr.Contains(desiredValue, StringComparison.OrdinalIgnoreCase))
+                {
+                    cb.SelectedIndex = i;
+                    return;
+                }
+            }
+        }
+        cb.SelectedIndex = 0;
+    }
+
+    private static string InterpolatePlainRowText(string template, Dictionary<string, string> row)
+    {
+        if (string.IsNullOrEmpty(template) || !template.Contains('{')) return template;
+        string result = template;
+        foreach (var (k, v) in row)
+        {
+            result = result.Replace($"{{{k}}}", v, StringComparison.OrdinalIgnoreCase);
+        }
+        return result;
+    }
+
+    private static JsonElement InterpolateFormJsonForRow(
+        JsonElement element,
+        Dictionary<string, string> row,
+        string fallbackRowKey)
+    {
+        using var ms = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(ms))
+        {
+            WriteInterpolatedNode(writer, element, propertyName: null, row, fallbackRowKey);
+        }
+        using JsonDocument doc = JsonDocument.Parse(ms.ToArray());
+        return doc.RootElement.Clone();
+    }
+
+    private static void WriteInterpolatedNode(
+        Utf8JsonWriter writer,
+        JsonElement el,
+        string? propertyName,
+        Dictionary<string, string> row,
+        string fallbackRowKey)
+    {
+        switch (el.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (JsonProperty prop in el.EnumerateObject())
+                {
+                    writer.WritePropertyName(prop.Name);
+                    WriteInterpolatedNode(writer, prop.Value, prop.Name, row, fallbackRowKey);
+                }
+                writer.WriteEndObject();
+                break;
+
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (JsonElement item in el.EnumerateArray())
+                {
+                    WriteInterpolatedNode(writer, item, null, row, fallbackRowKey);
+                }
+                writer.WriteEndArray();
+                break;
+
+            case JsonValueKind.String:
+            {
+                string raw = el.GetString() ?? string.Empty;
+                bool isUrlProp = propertyName is "target" or "action" or "options_endpoint" or "source_endpoint";
+                string resolved = isUrlProp
+                    ? InterpolateRowTemplate(raw, row, fallbackRowKey)
+                    : InterpolatePlainRowText(raw, row);
+                writer.WriteStringValue(resolved);
+                break;
+            }
+
+            default:
+                el.WriteTo(writer);
+                break;
+        }
+    }
+
+    private async Task OpenInterpolatedRowFormModalAsync(
+        JsonElement actionSpec,
+        Dictionary<string, string> row,
+        string rowKey,
+        Window hostWin)
+    {
+        if (!actionSpec.TryGetProperty("form", out JsonElement rawForm) ||
+            rawForm.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        string modalTitle = InterpolatePlainRowText(
+            GetStr(actionSpec, "modal_title", GetStr(actionSpec, "label", "Configure Record")),
+            row);
+
+        JsonElement resolvedForm = InterpolateFormJsonForRow(rawForm, row, rowKey);
+
+        var modal = new Window
+        {
+            Title = $"{modalTitle} | Cel-Tech-Serv Pty Ltd",
+            Icon = _ownerWindow.Icon,
+            Width = 640,
+            MaxHeight = 820,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = Brush.Parse("#0f172a"),
+            RequestedThemeVariant = ThemeVariant.Dark
+        };
+
+        Control modalBody = GetStr(resolvedForm, "type") == "ActionForm" &&
+                            resolvedForm.TryGetProperty("properties", out JsonElement fp)
+            ? BuildActionForm(fp, modal)
+            : RenderComponent(resolvedForm);
+
+        modal.Content = new ScrollViewer
+        {
+            Margin = new Thickness(20),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = modalBody
+        };
+
+        await modal.ShowDialog(hostWin);
+        await RefreshAllComponentsAsync();
+    }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_ROW_MODAL_INTERPOLATION_HELPERS]
+    // ==========================================================================
 
     private static string InterpolateRowTemplate(string template, Dictionary<string, string> row, string fallbackRowKey)
     {

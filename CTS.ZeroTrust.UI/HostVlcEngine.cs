@@ -322,6 +322,7 @@ public static class HostVlcEngine
 
     public static void Shutdown()
     {
+        HostVlcPlayerSession.DrainPendingTeardowns(1500);
         lock (InitLock)
         {
             if (_vlcInstance != IntPtr.Zero && _vlcRelease != null)
@@ -430,20 +431,27 @@ public static class HostVlcEngine
 
 // ==============================================================================
 // [LANDMARK START: SECTION_HOST_VLC_DOUBLE_BUFFERED_PLAYER_SESSION]
-// Lock-free UI frame blitter writing LibVLC RV32 frames into WriteableBitmap
+// Lock-free UI frame blitter writing LibVLC BGRA frames into WriteableBitmap
+// with async-drained native vmem teardown & compositor-safe bitmap disposal
 // ==============================================================================
 public sealed class HostVlcPlayerSession : IDisposable
 {
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<long, HostVlcPlayerSession> InFlightTeardowns = new();
+    private static long _nextTeardownId;
+    private static readonly object ScratchLock = new();
+    private static IntPtr _fallbackScratchBuffer;
+    private const int FallbackScratchBytes = 1920 * 1088 * 4;
+
     private readonly int _width;
     private readonly int _height;
     private readonly int _strideBytes;
     private readonly int _totalBytes;
     private readonly object _frameSync = new();
 
-    private readonly IntPtr _nativeDecodeBuffer;
+    private IntPtr _nativeDecodeBuffer;
     private readonly byte[] _stagedFrameBytes;
 
-    // Pinned delegate references so .NET GC never collects active C callbacks
+    // Pinned delegate references kept rooted in InFlightTeardowns until native PlayerRelease finishes
     private readonly HostVlcEngine.VlcVideoLockCb _lockDelegate;
     private readonly HostVlcEngine.VlcVideoUnlockCb _unlockDelegate;
     private readonly HostVlcEngine.VlcVideoDisplayCb _displayDelegate;
@@ -457,17 +465,50 @@ public sealed class HostVlcPlayerSession : IDisposable
     public event Action? OnFrameUpdated;
     public event Action? OnFirstFrameRendered;
 
+    private static IntPtr GetFallbackScratchBuffer()
+    {
+        IntPtr existing = Volatile.Read(ref _fallbackScratchBuffer);
+        if (existing != IntPtr.Zero)
+        {
+            return existing;
+        }
+
+        lock (ScratchLock)
+        {
+            if (_fallbackScratchBuffer == IntPtr.Zero)
+            {
+                _fallbackScratchBuffer = Marshal.AllocHGlobal(FallbackScratchBytes);
+            }
+            return _fallbackScratchBuffer;
+        }
+    }
+
+    public static void DrainPendingTeardowns(int maxWaitMs = 1500)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!InFlightTeardowns.IsEmpty && sw.ElapsedMilliseconds < maxWaitMs)
+        {
+            Thread.Sleep(25);
+        }
+    }
+
+    // ==========================================================================
+    // [LANDMARK START: SECTION_HOST_VLC_BGRA_SIMD_ALIGNED_SESSION]
+    // Enforces 16-pixel SIMD stride alignment, CPU vmem decode & explicit BGRA
+    // ==========================================================================
     public HostVlcPlayerSession(int renderWidth = 960, int renderHeight = 540)
     {
-        _width = Math.Clamp(renderWidth, 160, 1920);
-        _height = Math.Clamp(renderHeight, 90, 1080);
+        int alignedW = ((Math.Clamp(renderWidth, 160, 1920) + 15) / 16) * 16;
+        int alignedH = (Math.Clamp(renderHeight, 90, 1080) / 2) * 2;
+
+        _width = alignedW;
+        _height = alignedH;
         _strideBytes = _width * 4;
         _totalBytes = _strideBytes * _height;
 
         _nativeDecodeBuffer = Marshal.AllocHGlobal(_totalBytes);
         _stagedFrameBytes = new byte[_totalBytes];
 
-        // AlphaFormat.Opaque ensures Skia treats RV32 4th-byte 0x00 as 100% opaque BGRX
         TargetBitmap = new WriteableBitmap(
             new PixelSize(_width, _height),
             new Vector(96, 96),
@@ -481,7 +522,7 @@ public sealed class HostVlcPlayerSession : IDisposable
 
     public bool StartLoopbackStream(
         string loopbackUrl,
-        int networkCachingMs = 450,
+        int networkCachingMs = 1200,
         bool muteAudio = true,
         float initialRate = 1.0f)
     {
@@ -502,8 +543,15 @@ public sealed class HostVlcPlayerSession : IDisposable
 
         try
         {
-            HostVlcEngine.MediaAddOption!(media, $":network-caching={Math.Clamp(networkCachingMs, 100, 5000)}");
+            HostVlcEngine.MediaAddOption!(media, $":network-caching={Math.Clamp(Math.Max(networkCachingMs, 900), 300, 5000)}");
             HostVlcEngine.MediaAddOption!(media, ":clock-jitter=0");
+            HostVlcEngine.MediaAddOption!(media, ":clock-synchro=0");
+
+            // Decode directly in CPU RAM for vmem callbacks (avoids Mesa VA-API NV12 readback shifts)
+            HostVlcEngine.MediaAddOption!(
+                media,
+                HostVlcEngine.MajorVersion >= 4 ? ":dec-dev=none" : ":avcodec-hw=none");
+
             if (muteAudio)
             {
                 HostVlcEngine.MediaAddOption!(media, ":no-audio");
@@ -523,7 +571,7 @@ public sealed class HostVlcPlayerSession : IDisposable
         }
 
         HostVlcEngine.VideoSetCallbacks!(_player, _lockDelegate, _unlockDelegate, _displayDelegate, IntPtr.Zero);
-        HostVlcEngine.VideoSetFormat!(_player, "RV32", (uint)_width, (uint)_height, (uint)_strideBytes);
+        HostVlcEngine.VideoSetFormat!(_player, "BGRA", (uint)_width, (uint)_height, (uint)_strideBytes);
 
         int playRc = HostVlcEngine.PlayerPlay!(_player);
         if (playRc != 0)
@@ -540,10 +588,13 @@ public sealed class HostVlcPlayerSession : IDisposable
 
         return true;
     }
+    // ==========================================================================
+    // [LANDMARK END: SECTION_HOST_VLC_BGRA_SIMD_ALIGNED_SESSION]
+    // ==========================================================================
 
     public void SetPaused(bool paused)
     {
-        IntPtr mp = _player;
+        IntPtr mp = Volatile.Read(ref _player);
         if (mp != IntPtr.Zero && Volatile.Read(ref _disposed) == 0)
         {
             HostVlcEngine.PlayerSetPause!(mp, paused ? 1 : 0);
@@ -552,7 +603,7 @@ public sealed class HostVlcPlayerSession : IDisposable
 
     public void SetRate(float rate)
     {
-        IntPtr mp = _player;
+        IntPtr mp = Volatile.Read(ref _player);
         if (mp != IntPtr.Zero && Volatile.Read(ref _disposed) == 0)
         {
             HostVlcEngine.PlayerSetRate!(mp, Math.Clamp(rate, 0.25f, 8.0f));
@@ -564,7 +615,6 @@ public sealed class HostVlcPlayerSession : IDisposable
         IntPtr mp = Interlocked.Exchange(ref _player, IntPtr.Zero);
         if (mp != IntPtr.Zero)
         {
-            HostVlcEngine.VideoSetCallbacks!(mp, null, null, null, IntPtr.Zero);
             HostVlcEngine.StopPlayer(mp);
             HostVlcEngine.PlayerRelease!(mp);
         }
@@ -572,7 +622,10 @@ public sealed class HostVlcPlayerSession : IDisposable
 
     private IntPtr OnVlcLockBuffer(IntPtr opaque, IntPtr planes)
     {
-        Marshal.WriteIntPtr(planes, 0, _nativeDecodeBuffer);
+        // LibVLC's vmem.c writes decoded pixels into planes[0] without a NULL check;
+        // always supply a valid writable buffer even during async stop wind-down.
+        IntPtr buf = Volatile.Read(ref _nativeDecodeBuffer);
+        Marshal.WriteIntPtr(planes, 0, buf != IntPtr.Zero ? buf : GetFallbackScratchBuffer());
         return IntPtr.Zero;
     }
 
@@ -583,9 +636,18 @@ public sealed class HostVlcPlayerSession : IDisposable
             return;
         }
 
+        IntPtr buf = Volatile.Read(ref _nativeDecodeBuffer);
+        if (buf == IntPtr.Zero)
+        {
+            return;
+        }
+
         lock (_frameSync)
         {
-            Marshal.Copy(_nativeDecodeBuffer, _stagedFrameBytes, 0, _totalBytes);
+            if (Volatile.Read(ref _disposed) == 0 && _nativeDecodeBuffer != IntPtr.Zero)
+            {
+                Marshal.Copy(_nativeDecodeBuffer, _stagedFrameBytes, 0, _totalBytes);
+            }
         }
     }
 
@@ -610,27 +672,39 @@ public sealed class HostVlcPlayerSession : IDisposable
             return;
         }
 
-        using (ILockedFramebuffer fb = TargetBitmap.Lock())
+        try
         {
-            lock (_frameSync)
+            using (ILockedFramebuffer fb = TargetBitmap.Lock())
             {
-                if (fb.RowBytes == _strideBytes)
+                lock (_frameSync)
                 {
-                    Marshal.Copy(_stagedFrameBytes, 0, fb.Address, _totalBytes);
-                }
-                else
-                {
-                    int copyRowBytes = Math.Min(_strideBytes, fb.RowBytes);
-                    for (int y = 0; y < _height; y++)
+                    if (Volatile.Read(ref _disposed) != 0)
                     {
-                        Marshal.Copy(
-                            _stagedFrameBytes,
-                            y * _strideBytes,
-                            IntPtr.Add(fb.Address, y * fb.RowBytes),
-                            copyRowBytes);
+                        return;
+                    }
+
+                    if (fb.RowBytes == _strideBytes)
+                    {
+                        Marshal.Copy(_stagedFrameBytes, 0, fb.Address, _totalBytes);
+                    }
+                    else
+                    {
+                        int copyRowBytes = Math.Min(_strideBytes, fb.RowBytes);
+                        for (int y = 0; y < _height; y++)
+                        {
+                            Marshal.Copy(
+                                _stagedFrameBytes,
+                                y * _strideBytes,
+                                IntPtr.Add(fb.Address, y * fb.RowBytes),
+                                copyRowBytes);
+                        }
                     }
                 }
             }
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
         }
 
         if (!_firstFrameSeen)
@@ -649,14 +723,58 @@ public sealed class HostVlcPlayerSession : IDisposable
             return;
         }
 
-        Stop();
+        OnFrameUpdated = null;
+        OnFirstFrameRendered = null;
 
-        if (_nativeDecodeBuffer != IntPtr.Zero)
+        long teardownId = Interlocked.Increment(ref _nextTeardownId);
+        InFlightTeardowns[teardownId] = this;
+        IntPtr mp = Interlocked.Exchange(ref _player, IntPtr.Zero);
+        WriteableBitmap bitmapToDispose = TargetBitmap;
+
+        _ = Task.Run(async () =>
         {
-            Marshal.FreeHGlobal(_nativeDecodeBuffer);
-        }
+            try
+            {
+                if (mp != IntPtr.Zero)
+                {
+                    CtsDiagnostics.Trace("CTS-VLC-SESSION", $"Stopping native LibVLC player handle (teardown={teardownId})...");
+                    HostVlcEngine.StopPlayer(mp);
+                    HostVlcEngine.PlayerRelease!(mp);
+                    // Grace window for LibVLC 4 stop_async vmem worker drain prior to FreeHGlobal
+                    await Task.Delay(600).ConfigureAwait(false);
+                }
+                else
+                {
+                    await Task.Delay(350).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                CtsDiagnostics.Warn("CTS-VLC-SESSION", $"Native player teardown warning: {ex.Message}");
+            }
+            finally
+            {
+                IntPtr buf = Interlocked.Exchange(ref _nativeDecodeBuffer, IntPtr.Zero);
+                if (buf != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
 
-        TargetBitmap.Dispose();
+                InFlightTeardowns.TryRemove(teardownId, out _);
+
+                // Dispose WriteableBitmap on UI thread only after Avalonia's compositor has committed the detached frame
+                Dispatcher.UIThread.Post(() =>
+                {
+                    try
+                    {
+                        bitmapToDispose.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                });
+            }
+        });
     }
 }
 // ==============================================================================
@@ -664,11 +782,11 @@ public sealed class HostVlcPlayerSession : IDisposable
 // ==============================================================================
 
 // ==============================================================================
-// [LANDMARK START: SECTION_OSVMS_VIDEO_TILE_CONTROL]
-// Reusable Avalonia video tile supporting live/archive loopback streaming,
-// seamless multi-monitor tear-off re-attachment, HUD overlays & snapshot fallback
+// [LANDMARK START: SECTION_CTS_STREAM_TILE_CONTROL]
+// Reusable Avalonia stream tile supporting live/archive loopback mTLS streaming,
+// zero-drop multi-monitor tear-off transfer, OSSC/OSVMS feeds & snapshot fallback
 // ==============================================================================
-public sealed class OsvmsVideoTileControl : Border
+public sealed class CtsStreamTileControl : Border
 {
     private readonly DaemonGatewayClient _api;
     private readonly Image _videoImage;
@@ -677,23 +795,26 @@ public sealed class OsvmsVideoTileControl : Border
     private readonly int _renderWidth;
     private readonly int _renderHeight;
     private readonly int _cachingMs;
+    private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
 
     private HostVlcPlayerSession? _vlcSession;
     private string _activeTicketId = string.Empty;
+    private string _activeStreamEndpoint = string.Empty;
     private string _streamEndpoint = string.Empty;
     private string _snapshotEndpoint = string.Empty;
-    private bool _preferSnapshotOnly;
-    private bool _isAttachedToTree;
+    private readonly bool _preferSnapshotOnly;
+    private volatile bool _isAttachedToTree;
+    private int _treeStateGen;
     private float _currentRate = 1.0f;
 
-    public string CameraId { get; }
-    public string CameraTitle { get; }
-    public event Action<OsvmsVideoTileControl>? OnTileDoubleClicked;
+    public string SourceId { get; }
+    public string SourceTitle { get; }
+    public event Action<CtsStreamTileControl>? OnTileDoubleClicked;
     public event Action? OnStreamFirstFrame;
 
-    public OsvmsVideoTileControl(
+    public CtsStreamTileControl(
         DaemonGatewayClient api,
-        string cameraId,
+        string sourceId,
         string title,
         string subtitle,
         string streamEndpoint,
@@ -703,11 +824,11 @@ public sealed class OsvmsVideoTileControl : Border
         int renderHeight = 480,
         int cachingMs = 450,
         bool preferSnapshotOnly = false,
-        string? ptzActionPrefix = null)
+        string? controlActionPrefix = null)
     {
         _api = api;
-        CameraId = cameraId;
-        CameraTitle = title;
+        SourceId = sourceId;
+        SourceTitle = title;
         _streamEndpoint = streamEndpoint;
         _snapshotEndpoint = snapshotEndpoint;
         _renderWidth = renderWidth;
@@ -810,9 +931,9 @@ public sealed class OsvmsVideoTileControl : Border
         surfaceGrid.Children.Add(_loadingOverlay);
         surfaceGrid.Children.Add(hudBanner);
 
-        if (!string.IsNullOrWhiteSpace(ptzActionPrefix))
+        if (!string.IsNullOrWhiteSpace(controlActionPrefix))
         {
-            var ptzBar = new StackPanel
+            var ctrlBar = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 Spacing = 4,
@@ -821,7 +942,7 @@ public sealed class OsvmsVideoTileControl : Border
                 VerticalAlignment = VerticalAlignment.Bottom
             };
 
-            string cleanPtz = ptzActionPrefix.TrimEnd('/');
+            string cleanPrefix = controlActionPrefix.TrimEnd('/');
             foreach (var (cmd, lbl) in new[]
             {
                 ("left", "◀"),
@@ -843,15 +964,23 @@ public sealed class OsvmsVideoTileControl : Border
                 string capturedCmd = cmd;
                 btn.Click += async (_, _) =>
                 {
-                    await _api.PostJsonAsync($"{cleanPtz}/{capturedCmd}", new { });
-                    if (_preferSnapshotOnly || !HostVlcEngine.IsAvailable)
+                    try
                     {
-                        await RefreshSnapshotFallbackAsync();
+                        CtsDiagnostics.Trace("CTS-STREAM-TILE", $"Dispatching stream control '{capturedCmd}' on {SourceId}");
+                        await _api.PostJsonAsync($"{cleanPrefix}/{capturedCmd}", new { });
+                        if (_preferSnapshotOnly || !HostVlcEngine.IsAvailable)
+                        {
+                            await RefreshSnapshotFallbackAsync();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        CtsDiagnostics.Warn("CTS-STREAM-TILE", $"Control command warning ({SourceId}): {ex.Message}");
                     }
                 };
-                ptzBar.Children.Add(btn);
+                ctrlBar.Children.Add(btn);
             }
-            surfaceGrid.Children.Add(ptzBar);
+            surfaceGrid.Children.Add(ctrlBar);
         }
 
         Child = surfaceGrid;
@@ -868,16 +997,58 @@ public sealed class OsvmsVideoTileControl : Border
         AttachedToVisualTree += async (_, _) =>
         {
             _isAttachedToTree = true;
-            if (!string.IsNullOrWhiteSpace(_streamEndpoint) || !string.IsNullOrWhiteSpace(_snapshotEndpoint))
+            Interlocked.Increment(ref _treeStateGen);
+
+            try
             {
-                await ConnectOrRefreshAsync();
+                // Seamless multi-monitor pop-out / re-dock fast path: keep live WriteableBitmap running uninterrupted
+                if (_vlcSession != null &&
+                    !string.IsNullOrWhiteSpace(_streamEndpoint) &&
+                    string.Equals(_activeStreamEndpoint, _streamEndpoint, StringComparison.Ordinal))
+                {
+                    CtsDiagnostics.Trace("CTS-STREAM-TILE",
+                        $"Re-attached active stream tile '{SourceTitle}' ({SourceId}) to new window without interruption.");
+                    if (!ReferenceEquals(_videoImage.Source, _vlcSession.TargetBitmap))
+                    {
+                        _videoImage.Source = _vlcSession.TargetBitmap;
+                    }
+                    _videoImage.InvalidateVisual();
+                    return;
+                }
+
+                if (!string.IsNullOrWhiteSpace(_streamEndpoint) || !string.IsNullOrWhiteSpace(_snapshotEndpoint))
+                {
+                    await ConnectOrRefreshAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                CtsDiagnostics.Error("CTS-STREAM-TILE", $"AttachedToVisualTree error ({SourceId}): {ex.Message}");
             }
         };
 
         DetachedFromVisualTree += async (_, _) =>
         {
             _isAttachedToTree = false;
-            await StopAndReleaseTicketAsync();
+            int detachGen = Interlocked.Increment(ref _treeStateGen);
+
+            try
+            {
+                // Allow 250ms for SduiFloatingTabWindow pop-out or MainWindow re-dock re-attachment
+                await Task.Delay(250);
+                if (_isAttachedToTree || Volatile.Read(ref _treeStateGen) != detachGen)
+                {
+                    return;
+                }
+
+                CtsDiagnostics.Trace("CTS-STREAM-TILE",
+                    $"Tile '{SourceTitle}' ({SourceId}) remained detached; releasing mTLS stream session.");
+                await StopAndReleaseTicketAsync();
+            }
+            catch (Exception ex)
+            {
+                CtsDiagnostics.Error("CTS-STREAM-TILE", $"DetachedFromVisualTree error ({SourceId}): {ex.Message}");
+            }
         };
     }
 
@@ -885,6 +1056,7 @@ public sealed class OsvmsVideoTileControl : Border
     {
         _streamEndpoint = newRelativeStreamEndpoint;
         _currentRate = playbackRate;
+        CtsDiagnostics.Trace("CTS-STREAM-TILE", $"NavigateStreamAsync source={SourceId} endpoint={newRelativeStreamEndpoint} rate={playbackRate}");
         if (_isAttachedToTree)
         {
             await ConnectOrRefreshAsync();
@@ -901,48 +1073,72 @@ public sealed class OsvmsVideoTileControl : Border
 
     public async Task ConnectOrRefreshAsync()
     {
-        await StopAndReleaseTicketAsync();
-
-        if (!_preferSnapshotOnly && !string.IsNullOrWhiteSpace(_streamEndpoint) && HostVlcEngine.IsAvailable)
+        await _lifecycleLock.WaitAsync();
+        try
         {
-            _loadingOverlay.IsVisible = true;
-            _statusBadgeText.Text = "OPENING mTLS STREAM...";
-            _statusBadgeText.Foreground = Brush.Parse("#d4af37");
+            await StopAndReleaseTicketCoreLockedAsync();
 
-            DaemonGatewayClient.MediaStreamLease lease = await _api.MintMediaStreamAsync(_streamEndpoint);
-            if (!lease.Success)
+            if (!_isAttachedToTree)
             {
-                _statusBadgeText.Text = lease.ErrorMessage ?? "STREAM TICKET REJECTED";
-                _statusBadgeText.Foreground = Brush.Parse("#ef4444");
                 return;
             }
 
-            _activeTicketId = lease.TicketId;
-            _vlcSession = new HostVlcPlayerSession(_renderWidth, _renderHeight);
-            _videoImage.Source = _vlcSession.TargetBitmap;
-
-            _vlcSession.OnFirstFrameRendered += () =>
+            string targetStream = _streamEndpoint;
+            if (!_preferSnapshotOnly && !string.IsNullOrWhiteSpace(targetStream) && HostVlcEngine.IsAvailable)
             {
-                _loadingOverlay.IsVisible = false;
-                OnStreamFirstFrame?.Invoke();
-            };
-            _vlcSession.OnFrameUpdated += () => _videoImage.InvalidateVisual();
+                _loadingOverlay.IsVisible = true;
+                _statusBadgeText.Text = "OPENING mTLS STREAM...";
+                _statusBadgeText.Foreground = Brush.Parse("#d4af37");
 
-            bool started = _vlcSession.StartLoopbackStream(
-                lease.LoopbackUrl,
-                networkCachingMs: _cachingMs,
-                muteAudio: true,
-                initialRate: _currentRate);
+                CtsDiagnostics.Trace("CTS-STREAM-TILE", $"Minting loopback mTLS stream ticket for source={SourceId} ({targetStream})");
+                DaemonGatewayClient.MediaStreamLease lease = await _api.MintMediaStreamAsync(targetStream);
+                if (!lease.Success)
+                {
+                    _statusBadgeText.Text = lease.ErrorMessage ?? "STREAM TICKET REJECTED";
+                    _statusBadgeText.Foreground = Brush.Parse("#ef4444");
+                    return;
+                }
 
-            if (!started)
-            {
-                _statusBadgeText.Text = "VLC STREAM INIT FAILED";
-                _statusBadgeText.Foreground = Brush.Parse("#ef4444");
+                // If the tile was permanently detached while awaiting daemon IPC, revoke immediately
+                if (!_isAttachedToTree)
+                {
+                    await _api.RevokeMediaStreamTicketAsync(lease.TicketId);
+                    return;
+                }
+
+                var session = new HostVlcPlayerSession(_renderWidth, _renderHeight);
+                _activeTicketId = lease.TicketId;
+                _activeStreamEndpoint = targetStream;
+                _vlcSession = session;
+                _videoImage.Source = session.TargetBitmap;
+
+                session.OnFirstFrameRendered += () =>
+                {
+                    _loadingOverlay.IsVisible = false;
+                    OnStreamFirstFrame?.Invoke();
+                };
+                session.OnFrameUpdated += () => _videoImage.InvalidateVisual();
+
+                bool started = session.StartLoopbackStream(
+                    lease.LoopbackUrl,
+                    networkCachingMs: _cachingMs,
+                    muteAudio: true,
+                    initialRate: _currentRate);
+
+                if (!started)
+                {
+                    _statusBadgeText.Text = "VLC STREAM INIT FAILED";
+                    _statusBadgeText.Foreground = Brush.Parse("#ef4444");
+                }
+                return;
             }
-            return;
-        }
 
-        await RefreshSnapshotFallbackAsync();
+            await RefreshSnapshotFallbackAsync();
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+        }
     }
 
     public async Task RefreshSnapshotFallbackAsync()
@@ -985,17 +1181,47 @@ public sealed class OsvmsVideoTileControl : Border
         {
             _statusBadgeText.Text = "SNAPSHOT DECODE ERROR";
             _statusBadgeText.Foreground = Brush.Parse("#ef4444");
-            CtsDiagnostics.Warn("CTS-VLC-SNAP", $"Snapshot fallback decode error: {ex.Message}");
+            CtsDiagnostics.Warn("CTS-STREAM-SNAP", $"Snapshot fallback decode error: {ex.Message}");
         }
+    }
+
+    public bool TrySaveCurrentFramePng(Stream destination)
+    {
+        Bitmap? bmp = _vlcSession?.TargetBitmap ?? (_videoImage.Source as Bitmap);
+        if (bmp == null)
+        {
+            return false;
+        }
+        bmp.Save(destination);
+        return true;
     }
 
     public async Task StopAndReleaseTicketAsync()
     {
-        if (_vlcSession != null)
+        await _lifecycleLock.WaitAsync();
+        try
         {
-            _vlcSession.Dispose();
-            _vlcSession = null;
+            await StopAndReleaseTicketCoreLockedAsync();
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+        }
+    }
+
+    private async Task StopAndReleaseTicketCoreLockedAsync()
+    {
+        HostVlcPlayerSession? oldSession = _vlcSession;
+        _vlcSession = null;
+        _activeStreamEndpoint = string.Empty;
+
+        // CRITICAL: Detach Image.Source BEFORE disposing HostVlcPlayerSession so Avalonia's
+        // background Render Thread never reads a disposed WriteableBitmap surface.
+        if (oldSession != null)
+        {
             _videoImage.Source = null;
+            _videoImage.InvalidateVisual();
+            oldSession.Dispose();
         }
 
         if (!string.IsNullOrEmpty(_activeTicketId))
@@ -1007,5 +1233,5 @@ public sealed class OsvmsVideoTileControl : Border
     }
 }
 // ==============================================================================
-// [LANDMARK END: SECTION_OSVMS_VIDEO_TILE_CONTROL]
+// [LANDMARK END: SECTION_CTS_STREAM_TILE_CONTROL]
 // ==============================================================================
