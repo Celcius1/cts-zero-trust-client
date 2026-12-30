@@ -161,7 +161,13 @@ struct CtsDrmModeMapDumb {
     std::uint64_t offset;
 };
 
+struct CtsDrmGemClose {
+    std::uint32_t handle;
+    std::uint32_t pad;
+};
+
 constexpr unsigned long kDrmIoctlModeMapDumb = _IOWR('d', 0xB3, CtsDrmModeMapDumb);
+constexpr unsigned long kDrmIoctlGemClose    = _IOW('d', 0x09, CtsDrmGemClose);
 constexpr std::uint64_t kDrmFormatModInvalid = 0x00ffffffffffffffULL;
 
 constexpr std::uint32_t fourcc_code(char a, char b, char c, char d) noexcept {
@@ -181,6 +187,7 @@ struct DrmApi {
     CtsDrmModeCrtc* (*GetCrtc)(int, std::uint32_t){nullptr};
     void (*FreeCrtc)(CtsDrmModeCrtc*){nullptr};
     CtsDrmModeConnector* (*GetConnector)(int, std::uint32_t){nullptr};
+    CtsDrmModeConnector* (*GetConnectorCurrent)(int, std::uint32_t){nullptr};
     void (*FreeConnector)(CtsDrmModeConnector*){nullptr};
     CtsDrmModeEncoder* (*GetEncoder)(int, std::uint32_t){nullptr};
     void (*FreeEncoder)(CtsDrmModeEncoder*){nullptr};
@@ -327,8 +334,9 @@ const DrmApi* get_drm_locked() {
             g_drm.FreeResources      = reinterpret_cast<decltype(g_drm.FreeResources)>(::dlsym(h, "drmModeFreeResources"));
             g_drm.GetCrtc            = reinterpret_cast<decltype(g_drm.GetCrtc)>(::dlsym(h, "drmModeGetCrtc"));
             g_drm.FreeCrtc           = reinterpret_cast<decltype(g_drm.FreeCrtc)>(::dlsym(h, "drmModeFreeCrtc"));
-            g_drm.GetConnector       = reinterpret_cast<decltype(g_drm.GetConnector)>(::dlsym(h, "drmModeGetConnector"));
-            g_drm.FreeConnector      = reinterpret_cast<decltype(g_drm.FreeConnector)>(::dlsym(h, "drmModeFreeConnector"));
+            g_drm.GetConnector        = reinterpret_cast<decltype(g_drm.GetConnector)>(::dlsym(h, "drmModeGetConnector"));
+            g_drm.GetConnectorCurrent = reinterpret_cast<decltype(g_drm.GetConnectorCurrent)>(::dlsym(h, "drmModeGetConnectorCurrent"));
+            g_drm.FreeConnector       = reinterpret_cast<decltype(g_drm.FreeConnector)>(::dlsym(h, "drmModeFreeConnector"));
             g_drm.GetEncoder         = reinterpret_cast<decltype(g_drm.GetEncoder)>(::dlsym(h, "drmModeGetEncoder"));
             g_drm.FreeEncoder        = reinterpret_cast<decltype(g_drm.FreeEncoder)>(::dlsym(h, "drmModeFreeEncoder"));
             g_drm.GetPlaneResources  = reinterpret_cast<decltype(g_drm.GetPlaneResources)>(::dlsym(h, "drmModeGetPlaneResources"));
@@ -1059,13 +1067,40 @@ void normalise_and_pack_monitor_layout(std::vector<DiscoveredMonitor>& monitors)
     }
 }
 
+std::array<int, 8> g_persistent_card_fds{-1, -1, -1, -1, -1, -1, -1, -1};
+
+int get_or_open_persistent_card_fd_locked(const DrmApi* drm, int card_idx) {
+    int fd = g_persistent_card_fds[static_cast<std::size_t>(card_idx)];
+    if (fd >= 0) return fd;
+
+    const std::string card_path = "/dev/dri/card" + std::to_string(card_idx);
+    fd = ::open(card_path.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (fd == -1) return -1;
+
+    if (drm->DropMaster) (void)drm->DropMaster(fd);
+    if (drm->SetClientCap) (void)drm->SetClientCap(fd, 2ULL /* UNIVERSAL_PLANES */, 1ULL);
+    g_persistent_card_fds[static_cast<std::size_t>(card_idx)] = fd;
+    return fd;
+}
+
 struct ScopedDrmFleet {
-    std::array<int, 8> card_fds{-1, -1, -1, -1, -1, -1, -1, -1};
     std::vector<DiscoveredMonitor> monitors;
 
     ~ScopedDrmFleet() {
-        for (int fd : card_fds) {
-            if (fd >= 0) (void)::close(fd);
+        // Release fresh GEM buffer-object handles created by GetFB/GetFB2 without closing persistent card FDs
+        std::vector<std::pair<int, std::uint32_t>> closed;
+        closed.reserve(monitors.size() * 2U);
+        for (const auto& m : monitors) {
+            if (m.card_fd < 0) continue;
+            for (std::uint32_t h : m.fb2.handles) {
+                if (h == 0U) continue;
+                const auto key = std::make_pair(m.card_fd, h);
+                if (std::find(closed.begin(), closed.end(), key) == closed.end()) {
+                    closed.push_back(key);
+                    CtsDrmGemClose req{h, 0U};
+                    (void)::ioctl(m.card_fd, kDrmIoctlGemClose, &req);
+                }
+            }
         }
     }
 };
@@ -1074,24 +1109,24 @@ void enumerate_drm_monitors_locked(ScopedDrmFleet& out_fleet) {
     const DrmApi* drm = get_drm_locked();
     if (!drm) return;
 
-    for (int card_idx = 0; card_idx < 8; ++card_idx) {
-        const std::string card_path = "/dev/dri/card" + std::to_string(card_idx);
-        const int fd = ::open(card_path.c_str(), O_RDWR | O_CLOEXEC);
-        if (fd == -1) continue;
+    const auto get_conn_fn = drm->GetConnectorCurrent ? drm->GetConnectorCurrent : drm->GetConnector;
 
-        if (drm->DropMaster) (void)drm->DropMaster(fd);
-        if (drm->SetClientCap) (void)drm->SetClientCap(fd, 2ULL /* UNIVERSAL_PLANES */, 1ULL);
+    for (int card_idx = 0; card_idx < 8; ++card_idx) {
+        const int fd = get_or_open_persistent_card_fd_locked(drm, card_idx);
+        if (fd == -1) continue;
 
         CtsDrmModeRes* res = drm->GetResources(fd);
         if (!res) {
             (void)::close(fd);
+            g_persistent_card_fds[static_cast<std::size_t>(card_idx)] = -1;
             continue;
         }
 
         std::unordered_map<std::uint32_t, std::string> crtc_names;
-        if (drm->GetConnector && drm->FreeConnector && drm->GetEncoder && drm->FreeEncoder) {
+        if (get_conn_fn && drm->FreeConnector && drm->GetEncoder && drm->FreeEncoder) {
             for (int ki = 0; ki < res->count_connectors; ++ki) {
-                CtsDrmModeConnector* conn = drm->GetConnector(fd, res->connectors[ki]);
+                // Uses drmModeGetConnectorCurrent so we never trigger a 3s I2C/DDC EDID lock against meshagent
+                CtsDrmModeConnector* conn = get_conn_fn(fd, res->connectors[ki]);
                 if (!conn) continue;
                 if (conn->connection == 1U && conn->encoder_id != 0U) {
                     if (CtsDrmModeEncoder* enc = drm->GetEncoder(fd, conn->encoder_id)) {
@@ -1212,12 +1247,8 @@ void enumerate_drm_monitors_locked(ScopedDrmFleet& out_fleet) {
             drm->FreeCrtc(crtc);
         }
 
+        (void)card_used;
         drm->FreeResources(res);
-        if (card_used) {
-            out_fleet.card_fds[static_cast<std::size_t>(card_idx)] = fd;
-        } else {
-            (void)::close(fd);
-        }
     }
 
     if (!out_fleet.monitors.empty()) {

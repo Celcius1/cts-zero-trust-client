@@ -220,8 +220,16 @@ public static class EndpointNativeShim
         }
         else if (OperatingSystem.IsWindows())
         {
-            if (TryCaptureWindowsDesktopBgra(clampedW, clampedH, safeDisplay, out byte[]? winBgra, out int w, out int h) &&
-                winBgra != null)
+            if (!Environment.UserInteractive)
+            {
+                if (TryInvokeWindowsSessionWorker($"capture {safeDisplay} {clampedW} {clampedH}", 5_000, out byte[] png) &&
+                    png.Length > 64 && png[0] == 0x89 && png[1] == 0x50 && png[2] == 0x4E && png[3] == 0x47)
+                {
+                    return png;
+                }
+            }
+            else if (TryCaptureWindowsDesktopBgra(clampedW, clampedH, safeDisplay, out byte[]? winBgra, out int w, out int h) &&
+                     winBgra != null)
             {
                 return EncodeBgraToPng(winBgra, w, h);
             }
@@ -406,20 +414,34 @@ public static class EndpointNativeShim
             }
         }
 
-        var monitors = EnumerateWindowsMonitors();
-        var monitorDtos = new List<object>(monitors.Count);
-        foreach (var m in monitors)
+        object monitorsPayload;
+        if (!Environment.UserInteractive &&
+            TryInvokeWindowsSessionWorker("monitors", 3_000, out byte[] monJsonBytes) &&
+            monJsonBytes.Length > 2)
         {
-            monitorDtos.Add(new
+            try
             {
-                id = m.Id,
-                name = m.Name,
-                x = m.X,
-                y = m.Y,
-                width = m.Width,
-                height = m.Height,
-                primary = m.Primary
-            });
+                using JsonDocument doc = JsonDocument.Parse(monJsonBytes);
+                monitorsPayload = doc.RootElement.Clone();
+            }
+            catch
+            {
+                monitorsPayload = Array.Empty<object>();
+            }
+        }
+        else
+        {
+            var monitors = EnumerateWindowsMonitors();
+            var monitorDtos = new List<object>(monitors.Count);
+            foreach (var m in monitors)
+            {
+                monitorDtos.Add(new
+                {
+                    id = m.Id, name = m.Name, x = m.X, y = m.Y,
+                    width = m.Width, height = m.Height, primary = m.Primary
+                });
+            }
+            monitorsPayload = monitorDtos;
         }
 
         return JsonSerializer.Serialize(new
@@ -427,9 +449,259 @@ public static class EndpointNativeShim
             platform = "windows",
             recommended_tier = "tier2_dirty_rect_zstd",
             gpus = new[] { "WDDM-Adapter" },
-            monitors = monitorDtos,
+            monitors = monitorsPayload,
             sessions
         });
+    }
+
+    public static int RunWindowsSessionWorkerEntry(string[] args)
+    {
+        EnablePerMonitorDpiAwareness();
+        BindThreadToActiveInputDesktop();
+
+        string op = args[1];
+        if (op == "monitors")
+        {
+            var monitors = EnumerateWindowsMonitors();
+            var dtos = new List<object>(monitors.Count);
+            foreach (var m in monitors)
+            {
+                dtos.Add(new { id = m.Id, name = m.Name, x = m.X, y = m.Y, width = m.Width, height = m.Height, primary = m.Primary });
+            }
+            byte[] json = JsonSerializer.SerializeToUtf8Bytes(dtos);
+            using Stream stdout = Console.OpenStandardOutput();
+            stdout.Write(json, 0, json.Length);
+            stdout.Flush();
+            return 0;
+        }
+
+        if (op == "capture" &&
+            args.Length >= 5 &&
+            int.TryParse(args[2], out int dispIdx) &&
+            int.TryParse(args[3], out int maxW) &&
+            int.TryParse(args[4], out int maxH))
+        {
+            if (TryCaptureWindowsDesktopBgra(maxW, maxH, dispIdx, out byte[]? bgra, out int w, out int h) &&
+                bgra != null && w >= 16 && h >= 16)
+            {
+                byte[] png = EncodeBgraToPng(bgra, w, h);
+                using Stream stdout = Console.OpenStandardOutput();
+                stdout.Write(png, 0, png.Length);
+                stdout.Flush();
+                return 0;
+            }
+            return 2;
+        }
+
+        return 1;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes { public int nLength; public IntPtr lpSecurityDescriptor; public bool bInheritHandle; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct StartupInfoW
+    {
+        public int cb;
+        public string? lpReserved, lpDesktop, lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInformation { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+
+    [DllImport("Shcore.dll")]
+    private static extern int SetProcessDpiAwareness(int value);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetThreadDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr hDesktop);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint WTSGetActiveConsoleSessionId();
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSQueryUserToken(uint sessionId, out IntPtr phToken);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool DuplicateTokenEx(
+        IntPtr hExistingToken, uint dwDesiredAccess, IntPtr lpTokenAttributes,
+        int impersonationLevel, int tokenType, out IntPtr phNewToken);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool SetTokenInformation(
+        IntPtr tokenHandle, int tokenInfoClass, ref uint tokenInfo, uint tokenInfoLength);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessAsUserW(
+        IntPtr hToken, string? lpApplicationName, StringBuilder lpCommandLine,
+        IntPtr lpProcAttr, IntPtr lpThreadAttr, bool bInheritHandles, uint dwCreationFlags,
+        IntPtr lpEnvironment, string? lpCurrentDirectory, ref StartupInfoW lpStartupInfo, out ProcessInformation lpProcInfo);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, ref SecurityAttributes lpPipeAttr, uint nSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    private static void EnablePerMonitorDpiAwareness()
+    {
+        try { SetProcessDpiAwareness(2 /* PROCESS_PER_MONITOR_DPI_AWARE */); return; } catch { }
+        try { SetProcessDPIAware(); } catch { }
+    }
+
+    private static void BindThreadToActiveInputDesktop()
+    {
+        const uint access = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0040 | 0x0080 | 0x0100 | 0x40000000U;
+        IntPtr hDesk = OpenInputDesktop(0, false, access);
+        if (hDesk != IntPtr.Zero && !SetThreadDesktop(hDesk))
+        {
+            CloseDesktop(hDesk);
+        }
+    }
+
+    private static int ResolveActiveWindowsSessionId()
+    {
+        if (WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out IntPtr pInfo, out int count) && pInfo != IntPtr.Zero)
+        {
+            try
+            {
+                int sz = Marshal.SizeOf<WtsSessionInfoW>();
+                for (int i = 0; i < count; i++)
+                {
+                    WtsSessionInfoW si = Marshal.PtrToStructure<WtsSessionInfoW>(IntPtr.Add(pInfo, i * sz));
+                    if (si.SessionId > 0 && si.State == WtsConnectState.Active) return si.SessionId;
+                }
+            }
+            finally { WTSFreeMemory(pInfo); }
+        }
+        uint consoleSid = WTSGetActiveConsoleSessionId();
+        return (consoleSid != 0xFFFFFFFFU && consoleSid > 0) ? (int)consoleSid : -1;
+    }
+
+    private static IntPtr AcquireSessionSystemToken(int sessionId)
+    {
+        // Duplicate LocalSystem token and set TokenSessionId (12) so capture works on Default, UAC, and Winlogon desktops
+        if (OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle, 0x000E, out IntPtr hSelf))
+        {
+            try
+            {
+                if (DuplicateTokenEx(hSelf, 0x02000000, IntPtr.Zero, 2, 1, out IntPtr hPrimary))
+                {
+                    uint sid = (uint)sessionId;
+                    if (SetTokenInformation(hPrimary, 12 /* TokenSessionId */, ref sid, sizeof(uint)))
+                    {
+                        return hPrimary;
+                    }
+                    CloseHandle(hPrimary);
+                }
+            }
+            finally { CloseHandle(hSelf); }
+        }
+
+        if (WTSQueryUserToken((uint)sessionId, out IntPtr hUser) && hUser != IntPtr.Zero)
+        {
+            try
+            {
+                if (DuplicateTokenEx(hUser, 0x02000000, IntPtr.Zero, 2, 1, out IntPtr hPrimary))
+                {
+                    return hPrimary;
+                }
+            }
+            finally { CloseHandle(hUser); }
+        }
+        return IntPtr.Zero;
+    }
+
+    private static bool TryInvokeWindowsSessionWorker(string workerArgs, int timeoutMs, out byte[] stdoutBytes)
+    {
+        stdoutBytes = Array.Empty<byte>();
+        int sessionId = ResolveActiveWindowsSessionId();
+        if (sessionId <= 0) return false;
+
+        IntPtr hToken = AcquireSessionSystemToken(sessionId);
+        if (hToken == IntPtr.Zero) return false;
+
+        IntPtr hRead = IntPtr.Zero, hWrite = IntPtr.Zero;
+        try
+        {
+            var sa = new SecurityAttributes { nLength = Marshal.SizeOf<SecurityAttributes>(), bInheritHandle = true };
+            if (!CreatePipe(out hRead, out hWrite, ref sa, 0)) return false;
+            SetHandleInformation(hRead, 1 /* HANDLE_FLAG_INHERIT */, 0);
+
+            string exePath = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "CTS.ZeroTrust.Daemon.exe");
+            var cmdLine = new StringBuilder($"\"{exePath}\" --zte-session-worker {workerArgs}");
+
+            var si = new StartupInfoW
+            {
+                cb = Marshal.SizeOf<StartupInfoW>(),
+                lpDesktop = @"winsta0\default",
+                dwFlags = 0x00000101,
+                wShowWindow = 0,
+                hStdOutput = hWrite
+            };
+
+            if (!CreateProcessAsUserW(
+                    hToken, exePath, cmdLine, IntPtr.Zero, IntPtr.Zero, true,
+                    0x08000000U /* CREATE_NO_WINDOW */, IntPtr.Zero, AppContext.BaseDirectory, ref si, out ProcessInformation pi))
+            {
+                return false;
+            }
+
+            CloseHandle(hWrite);
+            hWrite = IntPtr.Zero;
+
+            try
+            {
+                using var pipeReader = new FileStream(
+                    new Microsoft.Win32.SafeHandles.SafeFileHandle(hRead, ownsHandle: true),
+                    FileAccess.Read, 16384, isAsync: false);
+                hRead = IntPtr.Zero;
+
+                using var ms = new MemoryStream(65536);
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = pipeReader.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (ms.Length + n > 4 * 1024 * 1024) break;
+                    ms.Write(buf, 0, n);
+                }
+
+                WaitForSingleObject(pi.hProcess, (uint)timeoutMs);
+                stdoutBytes = ms.ToArray();
+                return stdoutBytes.Length > 0;
+            }
+            finally
+            {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+        finally
+        {
+            if (hRead != IntPtr.Zero) CloseHandle(hRead);
+            if (hWrite != IntPtr.Zero) CloseHandle(hWrite);
+            CloseHandle(hToken);
+        }
     }
 
     private static string QueryWtsString(int sessionId, int infoClass)
@@ -453,11 +725,6 @@ public static class EndpointNativeShim
         outBgra = null;
         outW = 0;
         outH = 0;
-
-        if (!Environment.UserInteractive)
-        {
-            return false;
-        }
 
         int vx, vy, vw, vh;
         var monitors = displayIndex >= 1 ? EnumerateWindowsMonitors() : null;

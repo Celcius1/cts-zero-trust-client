@@ -14,6 +14,13 @@ using CTS.ZeroTrust.Core;
 using CTS.ZeroTrust.Daemon;
 using CTS.ZeroTrust.Daemon.Services;
 
+// Built-in ZTE Session-1+ Worker Mode (spawned by Session-0 LocalSystem Windows Service)
+if (OperatingSystem.IsWindows() && args.Length >= 2 && args[0] == "--zte-session-worker")
+{
+    Environment.Exit(EndpointNativeShim.RunWindowsSessionWorkerEntry(args));
+    return;
+}
+
 CaiCrypto.EnsureInitialised();
 
 // ==============================================================================

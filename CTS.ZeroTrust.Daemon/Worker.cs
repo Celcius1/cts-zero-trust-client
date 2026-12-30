@@ -95,15 +95,21 @@ public sealed class Worker : BackgroundService
                 var pipeSecurity = new PipeSecurity();
 
                 var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-                var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-                var authUsersSid = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
-                var networkSid = new SecurityIdentifier(WellKnownSidType.NetworkSid, null);
+            var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var interactiveSid = new SecurityIdentifier(WellKnownSidType.InteractiveSid, null);
+            var authUsersSid = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
+            var networkSid = new SecurityIdentifier(WellKnownSidType.NetworkSid, null);
 
-                pipeSecurity.AddAccessRule(new PipeAccessRule(systemSid, PipeAccessRights.FullControl, AccessControlType.Allow));
-                pipeSecurity.AddAccessRule(new PipeAccessRule(adminsSid, PipeAccessRights.FullControl, AccessControlType.Allow));
-                pipeSecurity.AddAccessRule(new PipeAccessRule(authUsersSid, PipeAccessRights.ReadWrite, AccessControlType.Allow));
-                // Explicit DENY on NetworkSid prevents remote SMB IPC$ access across LAN
-                pipeSecurity.AddAccessRule(new PipeAccessRule(networkSid, PipeAccessRights.FullControl, AccessControlType.Deny));
+            // Include Synchronize (0x100000) to match Win32 FILE_GENERIC_READ|FILE_GENERIC_WRITE
+            // so standard unprivileged desktop UI tokens connect to the LocalSystem daemon pipe.
+            const PipeAccessRights clientRights = PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize;
+
+            pipeSecurity.AddAccessRule(new PipeAccessRule(systemSid, PipeAccessRights.FullControl, AccessControlType.Allow));
+            pipeSecurity.AddAccessRule(new PipeAccessRule(adminsSid, PipeAccessRights.FullControl, AccessControlType.Allow));
+            pipeSecurity.AddAccessRule(new PipeAccessRule(interactiveSid, clientRights, AccessControlType.Allow));
+            pipeSecurity.AddAccessRule(new PipeAccessRule(authUsersSid, clientRights, AccessControlType.Allow));
+            // Explicit DENY on NetworkSid prevents remote SMB IPC$ access across LAN
+            pipeSecurity.AddAccessRule(new PipeAccessRule(networkSid, PipeAccessRights.FullControl, AccessControlType.Deny));
 
                 pipeServer = NamedPipeServerStreamAcl.Create(
                     DaemonIpcTransport.WindowsPipeName,
