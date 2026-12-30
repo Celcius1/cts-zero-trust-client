@@ -118,6 +118,11 @@ static async Task<int> RunHeadlessStatusProbeAsync()
             new DaemonIpcRequest { Operation = DaemonIpcOp.GetEndpointStatus },
             timeoutMs: 4_000);
 
+        if (!live.Success)
+        {
+            throw new IOException(live.ErrorMessage ?? "Privileged Daemon socket is not active.");
+        }
+
         Console.WriteLine($"Daemon Service IPC  : ONLINE");
         Console.WriteLine($"Endpoint Provisioned: {(live.IsMachineProvisioned ? "YES (Immutably Server-Pinned)" : "NO (Awaiting --adopt-cai)")}");
         if (live.IsMachineProvisioned)

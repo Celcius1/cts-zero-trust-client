@@ -364,27 +364,33 @@ public sealed class WireGuardService : IAsyncDisposable
             }
             _activeWindowsRouteDestinations.Clear();
         }
-        else if (!string.IsNullOrEmpty(_posixActiveConfPath))
+        else
         {
-            if (_posixUsedDirectIpFallback)
+            if (!string.IsNullOrEmpty(_posixActiveConfPath))
             {
+                if (!_posixUsedDirectIpFallback)
+                {
+                    string? wgQuickBin = FindExecutable(new[] { "/usr/bin/wg-quick", "/bin/wg-quick", "/opt/homebrew/bin/wg-quick", "/usr/local/bin/wg-quick" });
+                    if (wgQuickBin != null && File.Exists(_posixActiveConfPath))
+                    {
+                        await RunProcessSafeAsync(wgQuickBin, new[] { "down", _posixActiveConfPath }, ct).ConfigureAwait(false);
+                    }
+                }
+
+                if (File.Exists(_posixActiveConfPath))
+                {
+                    File.Delete(_posixActiveConfPath);
+                }
+                _posixActiveConfPath = null;
+            }
+
+            // Sweep any orphaned Linux cts0 kernel interface left behind by an unclean prior exit
+            if (OperatingSystem.IsLinux() && Directory.Exists($"/sys/class/net/{PosixInterfaceName}"))
+            {
+                CtsDiagnostics.Info("CTS-VPN-LINUX", $"Removing orphaned kernel interface '{PosixInterfaceName}' before tunnel bring-up...");
                 string ipBin = FindExecutable(new[] { "/sbin/ip", "/usr/sbin/ip", "/bin/ip", "/usr/bin/ip" }) ?? "ip";
                 await RunProcessSafeAsync(ipBin, new[] { "link", "del", "dev", PosixInterfaceName }, ct).ConfigureAwait(false);
             }
-            else
-            {
-                string? wgQuickBin = FindExecutable(new[] { "/usr/bin/wg-quick", "/bin/wg-quick", "/opt/homebrew/bin/wg-quick", "/usr/local/bin/wg-quick" });
-                if (wgQuickBin != null && File.Exists(_posixActiveConfPath))
-                {
-                    await RunProcessSafeAsync(wgQuickBin, new[] { "down", _posixActiveConfPath }, ct).ConfigureAwait(false);
-                }
-            }
-
-            if (File.Exists(_posixActiveConfPath))
-            {
-                File.Delete(_posixActiveConfPath);
-            }
-            _posixActiveConfPath = null;
         }
     }
 

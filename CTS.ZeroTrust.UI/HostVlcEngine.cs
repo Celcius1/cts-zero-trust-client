@@ -792,6 +792,7 @@ public sealed class CtsStreamTileControl : Border
     private readonly Image _videoImage;
     private readonly TextBlock _statusBadgeText;
     private readonly Border _loadingOverlay;
+    private readonly Button _monitorCycleBtn;
     private readonly int _renderWidth;
     private readonly int _renderHeight;
     private readonly int _cachingMs;
@@ -805,6 +806,7 @@ public sealed class CtsStreamTileControl : Border
     private readonly bool _preferSnapshotOnly;
     private volatile bool _isAttachedToTree;
     private int _treeStateGen;
+    private int _snapshotInFlight;
     private float _currentRate = 1.0f;
 
     public string SourceId { get; }
@@ -926,10 +928,28 @@ public sealed class CtsStreamTileControl : Border
             Child = topLeftHud
         };
 
+        _monitorCycleBtn = new Button
+        {
+            IsVisible = false,
+            FontSize = 10,
+            FontWeight = FontWeight.Bold,
+            FontFamily = new FontFamily("Consolas, Monospace"),
+            Padding = new Thickness(8, 4),
+            Margin = new Thickness(8),
+            CornerRadius = new CornerRadius(4),
+            Background = Brush.Parse("#D00f172a"),
+            BorderBrush = Brush.Parse("#d4af37"),
+            BorderThickness = new Thickness(1),
+            Foreground = Brush.Parse("#d4af37"),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top
+        };
+
         var surfaceGrid = new Grid();
         surfaceGrid.Children.Add(_videoImage);
         surfaceGrid.Children.Add(_loadingOverlay);
         surfaceGrid.Children.Add(hudBanner);
+        surfaceGrid.Children.Add(_monitorCycleBtn);
 
         if (!string.IsNullOrWhiteSpace(controlActionPrefix))
         {
@@ -1076,6 +1096,15 @@ public sealed class CtsStreamTileControl : Border
         await _lifecycleLock.WaitAsync();
         try
         {
+            if (_preferSnapshotOnly && _videoImage.Source != null)
+            {
+                if (_isAttachedToTree)
+                {
+                    await RefreshSnapshotFallbackAsync();
+                }
+                return;
+            }
+
             await StopAndReleaseTicketCoreLockedAsync();
 
             if (!_isAttachedToTree)
@@ -1141,10 +1170,35 @@ public sealed class CtsStreamTileControl : Border
         }
     }
 
+    public void ConfigureMonitorCycleButton(
+        IReadOnlyList<(int DisplayId, string Label, string SnapshotEndpoint)> options,
+        int initialIndex = 0)
+    {
+        if (options == null || options.Count <= 1)
+        {
+            _monitorCycleBtn.IsVisible = false;
+            return;
+        }
+
+        int currentIdx = Math.Clamp(initialIndex, 0, options.Count - 1);
+        _monitorCycleBtn.Content = $"🖥 {options[currentIdx].Label}";
+        _monitorCycleBtn.IsVisible = true;
+
+        _monitorCycleBtn.Click += async (_, e) =>
+        {
+            e.Handled = true;
+            currentIdx = (currentIdx + 1) % options.Count;
+            var picked = options[currentIdx];
+            _monitorCycleBtn.Content = $"🖥 {picked.Label}";
+            _snapshotEndpoint = picked.SnapshotEndpoint;
+            await RefreshSnapshotFallbackAsync();
+        };
+    }
+
     public async Task RefreshSnapshotFallbackAsync()
     {
-        string target = !string.IsNullOrWhiteSpace(_snapshotEndpoint) ? _snapshotEndpoint : _streamEndpoint;
-        if (string.IsNullOrWhiteSpace(target))
+        string baseTarget = !string.IsNullOrWhiteSpace(_snapshotEndpoint) ? _snapshotEndpoint : _streamEndpoint;
+        if (string.IsNullOrWhiteSpace(baseTarget))
         {
             _loadingOverlay.IsVisible = true;
             _statusBadgeText.Text = "AWAITING FEED SELECTION";
@@ -1152,19 +1206,39 @@ public sealed class CtsStreamTileControl : Border
             return;
         }
 
-        _loadingOverlay.IsVisible = true;
-        _statusBadgeText.Text = "FETCHING SNAPSHOT...";
-
-        GatewayApiResult res = await _api.GetAsync(target, silentPoll: true);
-        if (!res.IsSuccess || res.RawBytes.Length == 0)
+        if (Interlocked.CompareExchange(ref _snapshotInFlight, 1, 0) != 0)
         {
-            _statusBadgeText.Text = $"OFFLINE (HTTP {res.StatusCode})";
-            _statusBadgeText.Foreground = Brush.Parse("#ef4444");
             return;
         }
 
         try
         {
+            bool hasExistingFrame = _videoImage.Source != null;
+            if (!hasExistingFrame)
+            {
+                _loadingOverlay.IsVisible = true;
+                _statusBadgeText.Text = "FETCHING SNAPSHOT...";
+                _statusBadgeText.Foreground = Brush.Parse("#d4af37");
+            }
+
+            int cbIdx = baseTarget.IndexOf("?cb=", StringComparison.OrdinalIgnoreCase);
+            if (cbIdx < 0) cbIdx = baseTarget.IndexOf("&cb=", StringComparison.OrdinalIgnoreCase);
+            string cleanBase = cbIdx >= 0 ? baseTarget[..cbIdx] : baseTarget;
+            char sep = cleanBase.Contains('?') ? '&' : '?';
+            string target = $"{cleanBase}{sep}cb={Environment.TickCount64}";
+
+            GatewayApiResult res = await _api.GetAsync(target, silentPoll: true);
+            if (!res.IsSuccess || res.RawBytes.Length == 0)
+            {
+                if (_videoImage.Source == null)
+                {
+                    _loadingOverlay.IsVisible = true;
+                    _statusBadgeText.Text = $"OFFLINE (HTTP {res.StatusCode})";
+                    _statusBadgeText.Foreground = Brush.Parse("#ef4444");
+                }
+                return;
+            }
+
             byte[] imgBytes = res.ContentType.Contains("image/", StringComparison.OrdinalIgnoreCase)
                 ? res.RawBytes
                 : Convert.FromBase64String(DaemonGatewayClient.ExtractJsonField(res.BodyText, "image_b64") ?? string.Empty);
@@ -1173,15 +1247,27 @@ public sealed class CtsStreamTileControl : Border
             {
                 using var ms = new MemoryStream(imgBytes);
                 var bmp = new Bitmap(ms);
+                Bitmap? prevBmp = !ReferenceEquals(_videoImage.Source, _vlcSession?.TargetBitmap)
+                    ? (_videoImage.Source as Bitmap)
+                    : null;
                 _videoImage.Source = bmp;
                 _loadingOverlay.IsVisible = false;
+                prevBmp?.Dispose();
             }
         }
         catch (Exception ex)
         {
-            _statusBadgeText.Text = "SNAPSHOT DECODE ERROR";
-            _statusBadgeText.Foreground = Brush.Parse("#ef4444");
+            if (_videoImage.Source == null)
+            {
+                _loadingOverlay.IsVisible = true;
+                _statusBadgeText.Text = "SNAPSHOT DECODE ERROR";
+                _statusBadgeText.Foreground = Brush.Parse("#ef4444");
+            }
             CtsDiagnostics.Warn("CTS-STREAM-SNAP", $"Snapshot fallback decode error: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _snapshotInFlight, 0);
         }
     }
 

@@ -6,7 +6,7 @@
 ; ==============================================================================
 
 #define MyAppName "CTS Zero Trust Engine"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "Cel-Tech-Serv Pty Ltd"
 #define MyAppURL "https://celtechserv.com"
 #define MyServiceName "CTS Zero Trust Engine Daemon"

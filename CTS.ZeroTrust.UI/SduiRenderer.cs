@@ -3019,8 +3019,8 @@ public sealed class SduiRenderer
             };
         }
 
-        // Mode 1: Agnostic Multi-Source Live Stream Matrix Wall (OSVMS + OSSC)
-        if (protocol is "live_matrix" or "sdui_live_matrix" or "osvms_live_matrix")
+        // Mode 1: Agnostic Multi-Source Live Stream / Endpoint Overwatch Matrix Wall
+        if (protocol is "live_matrix" or "sdui_live_matrix" or "osvms_live_matrix" or "snapshot_matrix")
         {
             string modPfx = DeriveModuleApiPrefix(streamUrl, _activeAppId);
             string defaultInv = protocol == "osvms_live_matrix" ? $"{modPfx}/cameras" : $"{modPfx}/sources";
@@ -3030,8 +3030,9 @@ public sealed class SduiRenderer
                 GetStr(props, "cameras_endpoint", string.IsNullOrWhiteSpace(streamUrl) ? defaultInv : streamUrl));
             string livePref = GetStr(props, "live_stream_prefix", $"{modPfx}/streams/live");
             string snapPref = GetStr(props, "snapshot_prefix", string.IsNullOrWhiteSpace(rawSnapProp) ? invEp : rawSnapProp);
+            bool snapOnly = protocol == "snapshot_matrix" || GetBool(props, "prefer_snapshot_only", false);
 
-            var liveMatrix = new SduiLiveStreamMatrixControl(_api, invEp, livePref, snapPref, title);
+            var liveMatrix = new SduiLiveStreamMatrixControl(_api, invEp, livePref, snapPref, title, snapOnly);
             RegisterRefreshTarget(id, liveMatrix, _ => liveMatrix.ReloadStreamInventoryAsync());
             return liveMatrix;
         }

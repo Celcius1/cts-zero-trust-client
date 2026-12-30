@@ -16,6 +16,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
@@ -56,15 +57,22 @@ public sealed class SduiLiveStreamMatrixControl : Border
     private readonly string _inventoryEndpoint;
     private readonly string _liveStreamPrefix;
     private readonly string _snapshotPrefix;
+    private readonly bool _preferSnapshotOnly;
+    private readonly DispatcherTimer? _snapshotPollTimer;
+    private sealed record EndpointMonitorSpec(int Id, string Name, int Width, int Height);
 
     private readonly UniformGrid _matrixGrid;
     private readonly TextBlock _emptyOrStatusText;
+    private readonly ComboBox _displayModeCombo;
     private readonly ComboBox _gridSizeCombo;
     private readonly ComboBox _qualityCombo;
 
+    private readonly SemaphoreSlim _reloadLock = new(1, 1);
+    private int _pollTickInFlight;
     private string _lastMatrixSignature = string.Empty;
     private readonly List<CtsStreamTileControl> _activeTiles = new();
     private List<CtsStreamNodeSummary> _activeSources = new();
+    private readonly Dictionary<string, List<EndpointMonitorSpec>> _nodeMonitors = new(StringComparer.OrdinalIgnoreCase);
     private string? _maximisedSourceId;
 
     public SduiLiveStreamMatrixControl(
@@ -72,12 +80,37 @@ public sealed class SduiLiveStreamMatrixControl : Border
         string inventoryEndpoint,
         string liveStreamPrefix,
         string snapshotPrefix,
-        string headerTitle = "LIVE STREAM MATRIX")
+        string headerTitle = "LIVE STREAM MATRIX",
+        bool preferSnapshotOnly = false)
     {
         _api = api;
         _inventoryEndpoint = inventoryEndpoint.Trim();
         _liveStreamPrefix = liveStreamPrefix.TrimEnd('/');
         _snapshotPrefix = snapshotPrefix.TrimEnd('/');
+        _preferSnapshotOnly = preferSnapshotOnly;
+
+        if (_preferSnapshotOnly)
+        {
+            _snapshotPollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+            _snapshotPollTimer.Tick += async (_, _) =>
+            {
+                if (Interlocked.CompareExchange(ref _pollTickInFlight, 1, 0) != 0)
+                {
+                    return;
+                }
+                try
+                {
+                    foreach (CtsStreamTileControl t in _activeTiles.ToList())
+                    {
+                        await t.RefreshSnapshotFallbackAsync();
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _pollTickInFlight, 0);
+                }
+            };
+        }
 
         Background = Brush.Parse("#1e293b");
         BorderBrush = Brush.Parse("#334155");
@@ -176,12 +209,29 @@ public sealed class SduiLiveStreamMatrixControl : Border
             }
         };
 
+        _displayModeCombo = new ComboBox
+        {
+            Width = 185,
+            SelectedIndex = 0,
+            IsVisible = _preferSnapshotOnly,
+            ItemsSource = new[]
+            {
+                new ComboBoxItem { Content = "Displays: Combined", Tag = "combined" },
+                new ComboBoxItem { Content = "Displays: Split Monitors", Tag = "split" }
+            }
+        };
+        _displayModeCombo.SelectionChanged += (_, _) =>
+        {
+            _maximisedSourceId = null;
+            RebuildMatrixTiles();
+        };
+
         var rightControls = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 8,
             VerticalAlignment = VerticalAlignment.Center,
-            Children = { _qualityCombo, _gridSizeCombo, refreshBtn }
+            Children = { _displayModeCombo, _qualityCombo, _gridSizeCombo, refreshBtn }
         };
 
         Grid.SetColumn(leftHeader, 0);
@@ -229,45 +279,141 @@ public sealed class SduiLiveStreamMatrixControl : Border
 
         Child = root;
 
-        Loaded += async (_, _) => await ReloadStreamInventoryAsync();
+        Loaded += async (_, _) =>
+        {
+            await ReloadStreamInventoryAsync();
+            _snapshotPollTimer?.Start();
+        };
+        DetachedFromVisualTree += (_, _) => _snapshotPollTimer?.Stop();
+        AttachedToVisualTree += (_, _) =>
+        {
+            if (_activeTiles.Count > 0) _snapshotPollTimer?.Start();
+        };
     }
 
     public async Task ReloadStreamInventoryAsync(bool forceReconnect = false)
     {
-        CtsDiagnostics.Trace("CTS-STREAM-UI", $"ReloadStreamInventoryAsync(endpoint={_inventoryEndpoint}, force={forceReconnect})");
-
-        if (_activeTiles.Count == 0)
+        await _reloadLock.WaitAsync();
+        try
         {
-            _emptyOrStatusText.Text = "Synchronising stream inventory...";
-            _emptyOrStatusText.IsVisible = true;
-        }
+            CtsDiagnostics.Trace("CTS-STREAM-UI", $"ReloadStreamInventoryAsync(endpoint={_inventoryEndpoint}, force={forceReconnect})");
 
-        GatewayApiResult res = await _api.GetAsync(_inventoryEndpoint, silentPoll: true);
-        if (!res.IsSuccess)
-        {
             if (_activeTiles.Count == 0)
             {
-                _emptyOrStatusText.Text = $"Unable to reach stream inventory endpoint (HTTP {res.StatusCode}).";
+                _emptyOrStatusText.Text = "Synchronising stream inventory...";
+                _emptyOrStatusText.IsVisible = true;
             }
-            return;
+
+            GatewayApiResult res = await _api.GetAsync(_inventoryEndpoint, silentPoll: true);
+            if (!res.IsSuccess)
+            {
+                if (_activeTiles.Count == 0)
+                {
+                    _emptyOrStatusText.Text = $"Unable to reach stream inventory endpoint (HTTP {res.StatusCode}).";
+                }
+                return;
+            }
+
+            List<CtsStreamNodeSummary> enabledNodes = ParseNodeInventory(res.BodyText).Where(n => n.IsEnabled).ToList();
+
+            if (_preferSnapshotOnly)
+            {
+                foreach (CtsStreamNodeSummary node in enabledNodes)
+                {
+                    if (forceReconnect || !_nodeMonitors.ContainsKey(node.SourceId))
+                    {
+                        await ProbeNodeMonitorsAsync(node.SourceId);
+                    }
+                }
+            }
+
+            string nextSignature = string.Join(";", enabledNodes.Select(n =>
+            {
+                int mCount = _nodeMonitors.TryGetValue(n.SourceId, out var ml) ? ml.Count : 0;
+                return $"{n.SourceId}|{n.Name}|{n.EndpointAddress}|{n.RecordingMode}|m{mCount}";
+            }));
+
+            // Keep existing tiles mounted when topology is unchanged; refresh snapshot frames in-place
+            if (_activeTiles.Count > 0 &&
+                string.Equals(_lastMatrixSignature, nextSignature, StringComparison.Ordinal))
+            {
+                if (forceReconnect && _preferSnapshotOnly)
+                {
+                    foreach (CtsStreamTileControl t in _activeTiles.ToList())
+                    {
+                        await t.RefreshSnapshotFallbackAsync();
+                    }
+                }
+                return;
+            }
+
+            _lastMatrixSignature = nextSignature;
+            _activeSources = enabledNodes;
+            RebuildMatrixTiles();
         }
-
-        List<CtsStreamNodeSummary> enabledNodes = ParseNodeInventory(res.BodyText).Where(n => n.IsEnabled).ToList();
-        string nextSignature = string.Join(";", enabledNodes.Select(n =>
-            $"{n.SourceId}|{n.Name}|{n.EndpointAddress}|{n.RecordingMode}"));
-
-        // Keep running LibVLC live tiles uninterrupted when endpoint inventory is unchanged
-        if (!forceReconnect &&
-            _activeTiles.Count > 0 &&
-            string.Equals(_lastMatrixSignature, nextSignature, StringComparison.Ordinal))
+        finally
         {
-            return;
+            _reloadLock.Release();
         }
-
-        _lastMatrixSignature = nextSignature;
-        _activeSources = enabledNodes;
-        RebuildMatrixTiles();
     }
+
+    private async Task ProbeNodeMonitorsAsync(string sourceId)
+    {
+        try
+        {
+            GatewayApiResult sres = await _api.GetAsync(
+                $"{_snapshotPrefix}/{Uri.EscapeDataString(sourceId)}/sessions",
+                silentPoll: true);
+
+            if (!sres.IsSuccess || string.IsNullOrWhiteSpace(sres.BodyText))
+            {
+                if (!_nodeMonitors.ContainsKey(sourceId))
+                {
+                    _nodeMonitors[sourceId] = new List<EndpointMonitorSpec>();
+                }
+                return;
+            }
+
+            var parsed = new List<EndpointMonitorSpec>();
+            using JsonDocument doc = JsonDocument.Parse(sres.BodyText);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("monitors", out JsonElement monsEl) &&
+                monsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement m in monsEl.EnumerateArray())
+                {
+                    if (m.ValueKind != JsonValueKind.Object) continue;
+                    int id = m.TryGetProperty("id", out JsonElement idEl) && idEl.TryGetInt32(out int pid) ? pid : (parsed.Count + 1);
+                    string name = m.TryGetProperty("name", out JsonElement nmEl) && nmEl.ValueKind == JsonValueKind.String
+                        ? (nmEl.GetString() ?? $"Mon-{id}")
+                        : $"Mon-{id}";
+                    int w = m.TryGetProperty("width", out JsonElement wEl) && wEl.TryGetInt32(out int pw) ? pw : 0;
+                    int h = m.TryGetProperty("height", out JsonElement hEl) && hEl.TryGetInt32(out int ph) ? ph : 0;
+                    parsed.Add(new EndpointMonitorSpec(id, name, w, h));
+                }
+            }
+
+            if (parsed.Count > 0 || !_nodeMonitors.ContainsKey(sourceId))
+            {
+                _nodeMonitors[sourceId] = parsed;
+            }
+        }
+        catch
+        {
+            if (!_nodeMonitors.ContainsKey(sourceId))
+            {
+                _nodeMonitors[sourceId] = new List<EndpointMonitorSpec>();
+            }
+        }
+    }
+
+    private sealed record MatrixTileDescriptor(
+        string TileKey,
+        CtsStreamNodeSummary Node,
+        int DisplayIndex,
+        string DisplayTitle,
+        string DisplaySubtitle,
+        List<EndpointMonitorSpec>? AllMonitorsForCycle);
 
     private void RebuildMatrixTiles()
     {
@@ -288,14 +434,50 @@ public sealed class SduiLiveStreamMatrixControl : Border
 
         _emptyOrStatusText.IsVisible = false;
 
-        List<CtsStreamNodeSummary> visibleNodes;
+        bool splitMonitors = _preferSnapshotOnly &&
+            string.Equals((_displayModeCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString(), "split", StringComparison.OrdinalIgnoreCase);
+
+        var allDescriptors = new List<MatrixTileDescriptor>();
+        foreach (CtsStreamNodeSummary node in _activeSources)
+        {
+            _nodeMonitors.TryGetValue(node.SourceId, out List<EndpointMonitorSpec>? mons);
+            if (splitMonitors && mons != null && mons.Count > 1)
+            {
+                foreach (EndpointMonitorSpec m in mons)
+                {
+                    string resTag = (m.Width > 0 && m.Height > 0) ? $" {m.Width}×{m.Height}" : string.Empty;
+                    allDescriptors.Add(new MatrixTileDescriptor(
+                        $"{node.SourceId}#mon{m.Id}",
+                        node,
+                        m.Id,
+                        $"{node.Name} • {m.Name}",
+                        $"{node.EndpointAddress}{resTag}",
+                        null));
+                }
+            }
+            else
+            {
+                string sub = (mons != null && mons.Count > 1)
+                    ? $"{node.EndpointAddress} • {mons.Count} Displays"
+                    : node.EndpointAddress;
+                allDescriptors.Add(new MatrixTileDescriptor(
+                    node.SourceId,
+                    node,
+                    0,
+                    node.Name,
+                    sub,
+                    (mons != null && mons.Count > 1) ? mons : null));
+            }
+        }
+
+        List<MatrixTileDescriptor> visibleTiles;
         int cols;
 
         if (!string.IsNullOrEmpty(_maximisedSourceId))
         {
-            CtsStreamNodeSummary? match = _activeSources.FirstOrDefault(n =>
-                n.SourceId.Equals(_maximisedSourceId, StringComparison.OrdinalIgnoreCase));
-            visibleNodes = match != null ? new List<CtsStreamNodeSummary> { match } : _activeSources;
+            MatrixTileDescriptor? match = allDescriptors.FirstOrDefault(d =>
+                d.TileKey.Equals(_maximisedSourceId, StringComparison.OrdinalIgnoreCase));
+            visibleTiles = match != null ? new List<MatrixTileDescriptor> { match } : allDescriptors;
             cols = 1;
         }
         else
@@ -303,9 +485,9 @@ public sealed class SduiLiveStreamMatrixControl : Border
             int selectedTag = (_gridSizeCombo.SelectedItem as ComboBoxItem)?.Tag is int t ? t : 0;
             cols = selectedTag > 0
                 ? selectedTag
-                : (_activeSources.Count <= 1 ? 1 : (_activeSources.Count <= 4 ? 2 : (_activeSources.Count <= 9 ? 3 : 4)));
+                : (allDescriptors.Count <= 1 ? 1 : (allDescriptors.Count <= 4 ? 2 : (allDescriptors.Count <= 9 ? 3 : 4)));
 
-            visibleNodes = _activeSources.Take(cols * cols).ToList();
+            visibleTiles = allDescriptors.Take(cols * cols).ToList();
         }
 
         _matrixGrid.Columns = cols;
@@ -315,25 +497,49 @@ public sealed class SduiLiveStreamMatrixControl : Border
         bool isSingleHd = cols == 1;
         string effectiveQuality = isSingleHd ? "main" : baseQuality;
 
-        int renderW = isSingleHd ? 1280 : (cols == 2 ? 854 : 640);
-        int renderH = isSingleHd ? 720 : (cols == 2 ? 480 : 360);
+        int renderW = isSingleHd ? 1600 : (cols == 2 ? 1280 : 854);
+        int renderH = isSingleHd ? 900 : (cols == 2 ? 720 : 480);
 
-        foreach (CtsStreamNodeSummary node in visibleNodes)
+        foreach (MatrixTileDescriptor desc in visibleTiles)
         {
-            string streamPath = $"{_liveStreamPrefix}/{Uri.EscapeDataString(node.SourceId)}?quality={effectiveQuality}";
-            string snapPath = $"{_snapshotPrefix}/{Uri.EscapeDataString(node.SourceId)}/snapshot";
+            string escapedSid = Uri.EscapeDataString(desc.Node.SourceId);
+            string streamPath = _preferSnapshotOnly
+                ? string.Empty
+                : $"{_liveStreamPrefix}/{escapedSid}?quality={effectiveQuality}";
+
+            int reqW = (desc.DisplayIndex == 0 && desc.AllMonitorsForCycle != null) ? Math.Max(renderW, 1600) : renderW;
+            int reqH = (desc.DisplayIndex == 0 && desc.AllMonitorsForCycle != null) ? Math.Max(renderH, 900) : renderH;
+            string snapPath = $"{_snapshotPrefix}/{escapedSid}/snapshot?display={desc.DisplayIndex}&max_w={reqW}&max_h={reqH}&cb={Environment.TickCount64}";
 
             var tile = new CtsStreamTileControl(
                 _api,
-                node.SourceId,
-                node.Name,
-                node.EndpointAddress,
+                desc.TileKey,
+                desc.DisplayTitle,
+                desc.DisplaySubtitle,
                 streamPath,
                 snapPath,
-                isRecording: node.RecordingMode.Equals("always", StringComparison.OrdinalIgnoreCase),
-                renderWidth: renderW,
-                renderHeight: renderH,
-                cachingMs: 400);
+                isRecording: desc.Node.RecordingMode.Equals("always", StringComparison.OrdinalIgnoreCase),
+                renderWidth: reqW,
+                renderHeight: reqH,
+                cachingMs: 400,
+                preferSnapshotOnly: _preferSnapshotOnly);
+
+            if (_preferSnapshotOnly && desc.AllMonitorsForCycle is { Count: > 1 })
+            {
+                var cycleOpts = new List<(int DisplayId, string Label, string SnapshotEndpoint)>
+                {
+                    (0, $"All ({desc.AllMonitorsForCycle.Count})",
+                     $"{_snapshotPrefix}/{escapedSid}/snapshot?display=0&max_w=1600&max_h=900")
+                };
+                foreach (EndpointMonitorSpec m in desc.AllMonitorsForCycle)
+                {
+                    cycleOpts.Add((
+                        m.Id,
+                        $"{m.Id}: {m.Name}",
+                        $"{_snapshotPrefix}/{escapedSid}/snapshot?display={m.Id}&max_w=1280&max_h=720"));
+                }
+                tile.ConfigureMonitorCycleButton(cycleOpts, initialIndex: 0);
+            }
 
             tile.OnTileDoubleClicked += clicked =>
             {

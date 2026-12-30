@@ -131,7 +131,7 @@ public sealed class EndpointTelemetryService : BackgroundService
                     assigned_ip = vault.AssignedVpnIp,
                     os_description = RuntimeInformation.OSDescription,
                     architecture = RuntimeInformation.OSArchitecture.ToString(),
-                    daemon_version = "1.2.0",
+                    daemon_version = "1.3.0",
                     uptime_ms = Environment.TickCount64,
                     pinned_ca_sha256 = vault.PinnedRootCaSha256
                 };
@@ -244,8 +244,11 @@ public sealed class EndpointTelemetryService : BackgroundService
                         break;
 
                     case CtsTlvType.AppCommand:
-                        CtsDiagnostics.Trace("CTS-MUX", $"Received ZTE AppCommand frame ({frame.Payload.Length} bytes).");
+                    {
+                        string cmdJson = frame.PayloadUtf8;
+                        _ = Task.Run(() => _sessionBroker.HandleIncomingAppCommandAsync(cmdJson, ct), ct);
                         break;
+                    }
                 }
             }
         }

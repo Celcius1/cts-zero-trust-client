@@ -253,6 +253,77 @@ public sealed class EndpointSessionBrokerService : IDisposable
         }
     }
 
+    public async Task HandleIncomingAppCommandAsync(string commandEnvelopeJson, CancellationToken daemonCt)
+    {
+        string reqId = string.Empty;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(commandEnvelopeJson);
+            JsonElement root = doc.RootElement;
+
+            if (root.TryGetProperty("req_id", out JsonElement ridEl) && ridEl.ValueKind == JsonValueKind.String)
+            {
+                reqId = ridEl.GetString() ?? string.Empty;
+            }
+
+            string cmd = root.TryGetProperty("command", out JsonElement cmdEl) && cmdEl.ValueKind == JsonValueKind.String
+                ? (cmdEl.GetString() ?? string.Empty)
+                : string.Empty;
+
+            int maxW = 1600;
+            int maxH = 900;
+            int displayIdx = 0;
+            if (root.TryGetProperty("args", out JsonElement argsEl) && argsEl.ValueKind == JsonValueKind.Object)
+            {
+                if (argsEl.TryGetProperty("max_width", out JsonElement wEl) && wEl.TryGetInt32(out int pw)) maxW = pw;
+                if (argsEl.TryGetProperty("max_height", out JsonElement hEl) && hEl.TryGetInt32(out int ph)) maxH = ph;
+                if (argsEl.TryGetProperty("display", out JsonElement dEl) && dEl.TryGetInt32(out int pd)) displayIdx = pd;
+            }
+
+            byte statusByte = 1;
+            byte[] replyBody;
+
+            switch (cmd)
+            {
+                case "query_sessions":
+                    replyBody = Encoding.UTF8.GetBytes(EndpointNativeShim.QuerySessionsAndGpuJson());
+                    break;
+
+                case "capture_snapshot":
+                    replyBody = EndpointNativeShim.CaptureDisplayPng(maxW, maxH, displayIdx);
+                    break;
+
+                default:
+                    statusByte = 0;
+                    replyBody = Encoding.UTF8.GetBytes("{\"error\":\"Unsupported ZTE endpoint command.\"}");
+                    break;
+            }
+
+            if (Guid.TryParse(reqId, out _))
+            {
+                // AppCommandReply binary format: [36-byte ASCII req_id || 1-byte status || raw payload]
+                byte[] wire = new byte[37 + replyBody.Length];
+                Encoding.ASCII.GetBytes(reqId).CopyTo(wire, 0);
+                wire[36] = statusByte;
+                Buffer.BlockCopy(replyBody, 0, wire, 37, replyBody.Length);
+                await SendUplinkTlvFrameAsync(CtsTlvType.AppCommandReply, wire, daemonCt).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            CtsDiagnostics.Warn("CTS-CMD", $"Failed executing ZTE AppCommand: {ex.Message}");
+            if (Guid.TryParse(reqId, out _))
+            {
+                byte[] errBytes = Encoding.UTF8.GetBytes($"{{\"error\":\"{ex.Message}\"}}");
+                byte[] wire = new byte[37 + errBytes.Length];
+                Encoding.ASCII.GetBytes(reqId).CopyTo(wire, 0);
+                wire[36] = 0;
+                Buffer.BlockCopy(errBytes, 0, wire, 37, errBytes.Length);
+                try { await SendUplinkTlvFrameAsync(CtsTlvType.AppCommandReply, wire, daemonCt).ConfigureAwait(false); } catch { }
+            }
+        }
+    }
+
     private static byte[] ProcessTargetDecryptedPayload(byte[] plain)
     {
         byte[] echoed = new byte[EchoPrefix.Length + plain.Length];

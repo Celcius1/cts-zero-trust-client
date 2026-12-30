@@ -25,12 +25,14 @@
   </ItemGroup>
 
   <!-- Bundle native Wintun / WireGuard DLLs automatically when building on Windows -->
-  <ItemGroup>
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == '' OR $(RuntimeIdentifier.StartsWith('win'))">
     <Content Include="wireguard.dll" Condition="Exists('wireguard.dll')">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </Content>
     <Content Include="wintun.dll" Condition="Exists('wintun.dll')">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </Content>
   </ItemGroup>
 
