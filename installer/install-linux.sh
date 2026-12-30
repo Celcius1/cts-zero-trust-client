@@ -52,6 +52,10 @@ PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # /var/lib/cts-zte server lock vault and existing config files
 # ==============================================================================
 if [[ "${MODE}" == "uninstall" ]]; then
+    if [[ -f /var/lib/cts-zte/machine.cai.vault && ! -f /var/lib/cts-zte/machine.decommission.lease ]]; then
+        echo "[Cel-Tech-Serv ZTE] SECURITY LOCK: Endpoint is server-pinned. Run 'sudo cts-zte-ctl --unlock-vault <token>' first." >&2
+        exit 2
+    fi
     if [[ "${INIT_SYS}" == "openrc" && -x /etc/init.d/cts-zte-daemon ]]; then
         if ! rc-service cts-zte-daemon stop; then
             pkill -KILL -f "${INSTALL_ROOT}/daemon/CTS.ZeroTrust.Daemon" 2>/dev/null || true
@@ -108,7 +112,8 @@ install -d -m 0755 "${INSTALL_ROOT}/daemon" /var/log/cts-zte /usr/local/bin
 install -d -m 0700 /var/lib/cts-zte
 
 cp -a --remove-destination "${PKG_DIR}/daemon/." "${INSTALL_ROOT}/daemon/"
-chown -R root:root "${INSTALL_ROOT}/daemon" /var/lib/cts-zte /var/log/cts-zte
+chown -R root:root "${INSTALL_ROOT}/daemon" /var/log/cts-zte
+chown root:root /var/lib/cts-zte
 chmod 0755 "${INSTALL_ROOT}/daemon/CTS.ZeroTrust.Daemon"
 
 cat > /usr/local/bin/cts-zte-ctl <<'EOF'

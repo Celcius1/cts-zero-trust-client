@@ -32,7 +32,7 @@ public static class DaemonIpcOp
     public const string TearDownTunnel          = "teardown_tunnel";
     public const string ProxyMtlsRequest        = "proxy_mtls_request";
     public const string GetEndpointStatus       = "get_endpoint_status";
-    public const string GetOsscStatus           = "get_ossc_status"; // Legacy wire alias
+    public const string UnlockVault             = "unlock_vault";
     public const string MintMediaStreamTicket   = "mint_media_stream_ticket";
     public const string RevokeMediaStreamTicket = "revoke_media_stream_ticket";
 }
@@ -65,6 +65,10 @@ public sealed class DaemonIpcRequest
     // Populated for MintMediaStreamTicket / RevokeMediaStreamTicket ("*" revokes all active tickets)
     public string? MediaTicketId { get; set; }
     public int? MediaTicketLeaseSeconds { get; set; }
+
+    // Populated for UnlockVault (Stateless Ed25519 CTSU4.<payload>.<sig> token)
+    public string? UnlockToken { get; set; }
+    public bool DecommissionWipe { get; set; }
 }
 
 public sealed class DaemonIpcResponse
@@ -92,21 +96,16 @@ public sealed class DaemonIpcResponse
     public string? MediaTicketId { get; set; }
     public string? LoopbackStreamUrl { get; set; }
 
-    // Agnostic Endpoint Keeper & Telemetry Summary (with legacy JSON compatibility aliases)
+    // Machine Vault v4 Anti-Tamper Posture
+    public int VaultSchemaVersion { get; set; }
+    public ulong VaultGeneration { get; set; }
+    public bool IsAuthorityPinned { get; set; }
+    public bool IsKernelImmutableLocked { get; set; }
+    public string? DecommissionUnlockedUntilUtc { get; set; }
+
+    // Agnostic Endpoint Keeper & CTST Binary TLV Mux Summary
     public bool EndpointAgentConnected { get; set; }
     public string? EndpointStatusSummary { get; set; }
-
-    public bool OsscAgentConnected
-    {
-        get => EndpointAgentConnected;
-        set => EndpointAgentConnected = value;
-    }
-
-    public string? OsscStatusSummary
-    {
-        get => EndpointStatusSummary;
-        set => EndpointStatusSummary = value;
-    }
 }
 // ==============================================================================
 // [LANDMARK END: SECTION_1_DAEMON_IPC_DTO_CONTRACTS]

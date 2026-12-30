@@ -24,6 +24,7 @@ public sealed class EndpointTelemetryService : BackgroundService
     private readonly ILogger<EndpointTelemetryService> _logger;
     private readonly MachineVaultService _vaultService;
     private readonly MtlsGatewayService _mtlsGateway;
+    private readonly EndpointSessionBrokerService _sessionBroker;
     private readonly string _telemetryPrefix;
 
     private volatile bool _endpointConnected;
@@ -35,16 +36,18 @@ public sealed class EndpointTelemetryService : BackgroundService
         ILogger<EndpointTelemetryService> logger,
         MachineVaultService vaultService,
         MtlsGatewayService mtlsGateway,
+        EndpointSessionBrokerService sessionBroker,
         IConfiguration configuration)
     {
         _logger = logger;
         _vaultService = vaultService;
         _mtlsGateway = mtlsGateway;
+        _sessionBroker = sessionBroker;
 
-        string configuredPrefix = configuration["EndpointTelemetry:RoutePrefix"]?.Trim() ?? "/api/ossc";
+        string configuredPrefix = configuration["EndpointTelemetry:RoutePrefix"]?.Trim() ?? "/api/v1/endpoints";
         _telemetryPrefix = configuredPrefix.StartsWith('/')
             ? configuredPrefix.TrimEnd('/')
-            : "/api/ossc";
+            : "/api/v1/endpoints";
     }
 
     public bool IsConnected => _endpointConnected;
@@ -137,7 +140,7 @@ public sealed class EndpointTelemetryService : BackgroundService
                 {
                     Operation = DaemonIpcOp.ProxyMtlsRequest,
                     HttpMethod = "POST",
-                    RelativePathAndQuery = $"{_telemetryPrefix}/agent/heartbeat",
+                    RelativePathAndQuery = $"{_telemetryPrefix}/heartbeat",
                     ContentType = "application/json",
                     BodyBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(heartbeatPayload)),
                     IsSilentPoll = true
@@ -145,9 +148,16 @@ public sealed class EndpointTelemetryService : BackgroundService
 
                 DaemonIpcResponse hbResp = await _mtlsGateway.ProxyMtlsRequestAsync(hbReq, stoppingToken).ConfigureAwait(false);
                 _endpointConnected = hbResp.Success && hbResp.HttpStatusCode is >= 200 and < 300;
-                _statusSummary = _endpointConnected
-                    ? $"Active & Pinned ({vault.AssignedVpnIp})"
-                    : $"Tunnel Pinned ({vault.AssignedVpnIp}); endpoint telemetry standby (HTTP {hbResp.HttpStatusCode})";
+                if (!_endpointConnected)
+                {
+                    _statusSummary = $"Tunnel Pinned ({vault.AssignedVpnIp}); endpoint telemetry standby (HTTP {hbResp.HttpStatusCode})";
+                    await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                // 5. Open persistent unbuffered Machine-mTLS binary TLV downlink stream
+                _statusSummary = $"Active & Pinned ({vault.AssignedVpnIp})";
+                await RunPersistentTlvDownlinkAsync(vault, stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -159,7 +169,85 @@ public sealed class EndpointTelemetryService : BackgroundService
                 _logger.LogDebug("[CTS-KEEPER] Tunnel/telemetry cycle exception: {Msg}", ex.Message);
             }
 
-            await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken).ConfigureAwait(false);
+            await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task RunPersistentTlvDownlinkAsync(MachineVaultState vault, CancellationToken ct)
+    {
+        var (streamResp, errCode, _) = await _mtlsGateway.OpenUpstreamMediaStreamAsync(
+            upstreamMethodStr: "GET",
+            relativePathAndQuery: $"{_telemetryPrefix}/mux",
+            bearerToken: null,
+            contentType: null,
+            bodyBytes: null,
+            byteRangeHeader: null,
+            isSilentPoll: true,
+            headOnly: false,
+            ct: ct).ConfigureAwait(false);
+
+        if (streamResp == null)
+        {
+            CtsDiagnostics.Trace("CTS-MUX", $"Binary TLV mux open deferred (HTTP {errCode}); falling back to poll cycle.");
+            await Task.Delay(TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+            return;
+        }
+
+        using (streamResp)
+        {
+            if (!streamResp.IsSuccessStatusCode)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+                return;
+            }
+
+            _endpointConnected = true;
+            _statusSummary = $"Active & Pinned ({vault.AssignedVpnIp} | LIVE-TLV Mux)";
+            CtsDiagnostics.Info("CTS-MUX", $"Persistent ZTE CTST binary TLV mux established ({vault.AssignedVpnIp}).");
+
+            await using var netStream = await streamResp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            while (!ct.IsCancellationRequested)
+            {
+                CtsTlvFrame? frame = await CtsTlvCodec.ReadFrameAsync(netStream, ct).ConfigureAwait(false);
+                if (frame == null)
+                {
+                    break;
+                }
+
+                switch (frame.Type)
+                {
+                    case CtsTlvType.ServerHello:
+                        CtsDiagnostics.Trace("CTS-MUX", $"Received ServerHello: {frame.PayloadUtf8}");
+                        break;
+
+                    case CtsTlvType.KeepalivePing:
+                    {
+                        byte[] pongBytes = Encoding.UTF8.GetBytes(
+                            JsonSerializer.Serialize(new { uptime_ms = Environment.TickCount64 }));
+                        _ = _sessionBroker.SendUplinkTlvFrameAsync(CtsTlvType.KeepalivePong, pongBytes, ct);
+                        break;
+                    }
+
+                    case CtsTlvType.SessionOffer:
+                    {
+                        string offerJson = frame.PayloadUtf8;
+                        _ = Task.Run(() => _sessionBroker.HandleIncomingSessionOfferAsync(offerJson, ct), ct);
+                        break;
+                    }
+
+                    case CtsTlvType.RelayCipher:
+                        _ = Task.Run(() => _sessionBroker.HandleIncomingRelayCipherAsync(frame.Payload, ct), ct);
+                        break;
+
+                    case CtsTlvType.SessionClose:
+                        _sessionBroker.HandleIncomingSessionClose(frame.PayloadUtf8);
+                        break;
+
+                    case CtsTlvType.AppCommand:
+                        CtsDiagnostics.Trace("CTS-MUX", $"Received ZTE AppCommand frame ({frame.Payload.Length} bytes).");
+                        break;
+                }
+            }
         }
     }
     // ==========================================================================

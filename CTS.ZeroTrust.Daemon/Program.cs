@@ -42,6 +42,12 @@ if (args.Length >= 1)
         Environment.ExitCode = await RunHeadlessCaiAdoptionAsync(args);
         return;
     }
+
+    if (cmd.Equals("--unlock-vault", StringComparison.OrdinalIgnoreCase))
+    {
+        Environment.ExitCode = await RunHeadlessVaultUnlockAsync(args);
+        return;
+    }
 }
 // ==============================================================================
 // [LANDMARK END: SECTION_1_HEADLESS_CLI_DISPATCHER]
@@ -67,6 +73,7 @@ IHost host = builder
         services.AddSingleton<MachineVaultService>();
         services.AddSingleton<WireGuardService>();
         services.AddSingleton<MtlsGatewayService>();
+        services.AddSingleton<EndpointSessionBrokerService>();
         services.AddSingleton<EndpointTelemetryService>();
         services.AddSingleton<LocalMediaRelayService>();
 
@@ -88,14 +95,16 @@ await host.RunAsync();
 static void PrintCliBanner()
 {
     Console.WriteLine("==========================================================================");
-    Console.WriteLine(" Cel-Tech-Serv Pty Ltd — CTS Zero Trust Engine & OSSC Headless Daemon CLI");
+    Console.WriteLine(" Cel-Tech-Serv Pty Ltd — CTS Zero Trust Engine Privileged Daemon CLI");
     Console.WriteLine(" Licence: GNU Affero General Public License v3.0 or later (AGPL-3.0)");
     Console.WriteLine("==========================================================================");
     Console.WriteLine("Usage:");
     Console.WriteLine("  CTS.ZeroTrust.Daemon                       Run background daemon / service");
-    Console.WriteLine("  CTS.ZeroTrust.Daemon --status              Display vault, VPN & OSSC status");
+    Console.WriteLine("  CTS.ZeroTrust.Daemon --status              Display vault, VPN & mux status");
     Console.WriteLine("  CTS.ZeroTrust.Daemon --adopt-cai <file> [--name <label>] [--pin-stdin]");
-    Console.WriteLine("                                             Adopt .cai & pin headless node");
+    Console.WriteLine("                                             Adopt .cai & pin hardware node");
+    Console.WriteLine("  CTS.ZeroTrust.Daemon --unlock-vault <token> [--decommission]");
+    Console.WriteLine("                                             Verify Ed25519 token & unlock/wipe");
 }
 
 static async Task<int> RunHeadlessStatusProbeAsync()
@@ -119,6 +128,13 @@ static async Task<int> RunHeadlessStatusProbeAsync()
             Console.WriteLine($"WireGuard Tunnel    : {(live.IsTunnelActive ? "ACTIVE & ROUTING" : "STANDBY / RECONNECTING")}");
             Console.WriteLine($"Pinned Gateway URL  : {live.LockedGatewayUrl}");
             Console.WriteLine($"Pinned Root CA Hash : {live.LockedRootCaSha256}");
+            Console.WriteLine($"Vault Anti-Tamper   : Schema v{live.VaultSchemaVersion} (Gen #{live.VaultGeneration} | " +
+                              $"Ed25519 Pin={(live.IsAuthorityPinned ? "VERIFIED" : "UPGRADING")} | " +
+                              $"KernelLock={(live.IsKernelImmutableLocked ? "ACTIVE" : "ACL-ONLY")})");
+            if (!string.IsNullOrWhiteSpace(live.DecommissionUnlockedUntilUtc))
+            {
+                Console.WriteLine($"Decommission Window : OPEN UNTIL {live.DecommissionUnlockedUntilUtc}");
+            }
             Console.WriteLine($"Endpoint Telemetry  : {live.EndpointStatusSummary ?? (live.EndpointAgentConnected ? "Connected" : "Standby")}");
             Console.WriteLine($"Enrolled Identities : {live.EnrolledOperators.Count}");
         }
@@ -281,6 +297,53 @@ static async Task<int> RunHeadlessCaiAdoptionAsync(string[] cliArgs)
     Console.WriteLine($"[CTS-OSSC] Tunnel Mode       : {(adoptedViaRunningDaemon ? "ACTIVE IN BACKGROUND SERVICE" : "SEALED (Start service to connect)")}");
     Console.WriteLine("--------------------------------------------------------------------------");
     return 0;
+}
+
+static async Task<int> RunHeadlessVaultUnlockAsync(string[] cliArgs)
+{
+    if (cliArgs.Length < 2 || string.IsNullOrWhiteSpace(cliArgs[1]))
+    {
+        Console.Error.WriteLine("[CTS-VAULT] ERROR: Missing signed Ed25519 CTSU4 unlock token.");
+        PrintCliBanner();
+        return 1;
+    }
+
+    string rawToken = cliArgs[1].Trim();
+    bool wipeNow = cliArgs.Skip(2).Any(a => a.Equals("--decommission", StringComparison.OrdinalIgnoreCase));
+
+    try
+    {
+        DaemonIpcResponse ipcResp = await DaemonIpcTransport.SendToDaemonAsync(
+            new DaemonIpcRequest
+            {
+                Operation = DaemonIpcOp.UnlockVault,
+                UnlockToken = rawToken,
+                DecommissionWipe = wipeNow
+            },
+            timeoutMs: 15_000);
+
+        if (!ipcResp.Success)
+        {
+            Console.Error.WriteLine($"[CTS-VAULT] UNLOCK REJECTED: {ipcResp.ErrorMessage}");
+            return 2;
+        }
+
+        Console.WriteLine($"[CTS-VAULT] SUCCESS: {ipcResp.ErrorMessage}");
+        return 0;
+    }
+    catch
+    {
+        using var vaultSvc = new MachineVaultService();
+        var (ok, msg) = await vaultSvc.UnlockOrDecommissionVaultAsync(rawToken, wipeNow);
+        if (!ok)
+        {
+            Console.Error.WriteLine($"[CTS-VAULT] OFFLINE UNLOCK REJECTED: {msg}");
+            return 2;
+        }
+
+        Console.WriteLine($"[CTS-VAULT] OFFLINE SUCCESS: {msg}");
+        return 0;
+    }
 }
 
 static string ReadMaskedConsoleLine()

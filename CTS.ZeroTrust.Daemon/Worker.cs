@@ -31,21 +31,27 @@ public sealed class Worker : BackgroundService
     // Privileged Daemon IPC service host entry point
     // ==========================================================================
     private readonly ILogger<Worker> _logger;
+    private readonly MachineVaultService _vaultService;
     private readonly WireGuardService _wgService;
     private readonly MtlsGatewayService _mtlsGateway;
+    private readonly EndpointSessionBrokerService _sessionBroker;
     private readonly EndpointTelemetryService _endpointTelemetry;
     private readonly LocalMediaRelayService _mediaRelay;
 
     public Worker(
         ILogger<Worker> logger,
+        MachineVaultService vaultService,
         WireGuardService wgService,
         MtlsGatewayService mtlsGateway,
+        EndpointSessionBrokerService sessionBroker,
         EndpointTelemetryService endpointTelemetry,
         LocalMediaRelayService mediaRelay)
     {
         _logger = logger;
+        _vaultService = vaultService;
         _wgService = wgService;
         _mtlsGateway = mtlsGateway;
+        _sessionBroker = sessionBroker;
         _endpointTelemetry = endpointTelemetry;
         _mediaRelay = mediaRelay;
     }
@@ -244,7 +250,6 @@ public sealed class Worker : BackgroundService
         {
             case DaemonIpcOp.GetVaultStatus:
             case DaemonIpcOp.GetEndpointStatus:
-            case DaemonIpcOp.GetOsscStatus:
                 return await _mtlsGateway.BuildVaultStatusResponseAsync(ct).ConfigureAwait(false);
 
             case DaemonIpcOp.AdoptCai:
@@ -276,10 +281,54 @@ public sealed class Worker : BackgroundService
                 return await _mtlsGateway.BuildVaultStatusResponseAsync(ct).ConfigureAwait(false);
 
             case DaemonIpcOp.ProxyMtlsRequest:
+            {
+                if (string.Equals(req.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(req.RelativePathAndQuery))
+                {
+                    string cleanPath = req.RelativePathAndQuery.Split('?')[0].Trim();
+                    const string pfx = "/api/v1/endpoints/";
+                    const string sfx = "/verify-e2ee";
+                    if (cleanPath.StartsWith(pfx, StringComparison.OrdinalIgnoreCase) &&
+                        cleanPath.EndsWith(sfx, StringComparison.OrdinalIgnoreCase) &&
+                        cleanPath.Length == pfx.Length + 36 + sfx.Length)
+                    {
+                        string targetDeviceId = cleanPath.Substring(pfx.Length, 36);
+                        if (Guid.TryParse(targetDeviceId, out _))
+                        {
+                            return await _sessionBroker
+                                .ExecuteUiVerifyE2eeActionAsync(targetDeviceId, req.BearerToken, ct)
+                                .ConfigureAwait(false);
+                        }
+                    }
+                }
                 return await _mtlsGateway.ProxyMtlsRequestAsync(req, ct).ConfigureAwait(false);
+            }
 
             case DaemonIpcOp.MintMediaStreamTicket:
                 return _mediaRelay.MintTicket(req);
+
+            case DaemonIpcOp.UnlockVault:
+            {
+                if (string.IsNullOrWhiteSpace(req.UnlockToken))
+                {
+                    return new DaemonIpcResponse { Success = false, ErrorMessage = "Missing Ed25519 unlock token." };
+                }
+
+                var (unlocked, msg) = await _vaultService
+                    .UnlockOrDecommissionVaultAsync(req.UnlockToken, req.DecommissionWipe, ct)
+                    .ConfigureAwait(false);
+
+                if (unlocked && req.DecommissionWipe)
+                {
+                    _mediaRelay.RevokeAllTickets();
+                    await _wgService.TearDownAsync(ct).ConfigureAwait(false);
+                }
+
+                DaemonIpcResponse status = await _mtlsGateway.BuildVaultStatusResponseAsync(ct).ConfigureAwait(false);
+                status.Success = unlocked;
+                status.ErrorMessage = msg;
+                return status;
+            }
 
             case DaemonIpcOp.RevokeMediaStreamTicket:
                 return _mediaRelay.RevokeTicket(req.MediaTicketId);

@@ -136,6 +136,12 @@ public sealed partial class MtlsGatewayService : IDisposable
             await ResetPermanentHttpClientAsync(vault, ct).ConfigureAwait(false);
         }
 
+        if (string.IsNullOrWhiteSpace(vault.PinnedAuthorityEd25519PubKey) ||
+            string.IsNullOrWhiteSpace(vault.AuthorityPinSignature))
+        {
+            await TryUpgradeVaultV4AttestationAsync(vault, ct).ConfigureAwait(false);
+        }
+
         return (true, null);
     }
     // ==========================================================================
@@ -242,6 +248,12 @@ public sealed partial class MtlsGatewayService : IDisposable
             string signedCertPem = root.GetProperty("SignedClientCertPEM").GetString() ?? string.Empty;
             string returnedRootCaPem = root.GetProperty("RootCACertPEM").GetString() ?? string.Empty;
             string certFingerprint = root.GetProperty("CertFingerprint").GetString() ?? string.Empty;
+            string authorityEd25519Pub = root.TryGetProperty("AuthorityEd25519PublicKey", out JsonElement authPubEl)
+                ? (authPubEl.GetString() ?? string.Empty)
+                : string.Empty;
+            string authorityPinSig = root.TryGetProperty("AuthorityPinSignature", out JsonElement authSigEl)
+                ? (authSigEl.GetString() ?? string.Empty)
+                : string.Empty;
 
             // Verify returned Root CA matches the .cai's Root CA pin before committing
             string returnedCaSha256 = CaiCrypto.ComputeCertificateDerSha256Hex(returnedRootCaPem);
@@ -250,7 +262,24 @@ public sealed partial class MtlsGatewayService : IDisposable
                 throw new CryptographicException("Handover Root CA fingerprint mismatch.");
             }
 
-            // 6. Merge operator into EnrolledOperators list and seal MachineVaultState
+            if (!string.IsNullOrWhiteSpace(authorityEd25519Pub))
+            {
+                bool pinVerified = VaultAttestation.VerifyServerPinSignature(
+                    authorityEd25519Pub,
+                    authorityPinSig,
+                    deviceId,
+                    assignedIp,
+                    serverPubKey,
+                    rootCaSha256,
+                    certFingerprint);
+
+                if (!pinVerified)
+                {
+                    throw new CryptographicException("Handover Ed25519 Enrolling Authority signature verification failed.");
+                }
+            }
+
+            // 6. Merge operator into EnrolledOperators list and seal MachineVaultState v4
             List<EnrolledOperatorSummary> operators = existingVault?.EnrolledOperators ?? new List<EnrolledOperatorSummary>();
             EnrolledOperatorSummary? existingOp = operators.FirstOrDefault(o =>
                 o.Username.Equals(cai.Username, StringComparison.OrdinalIgnoreCase));
@@ -275,7 +304,11 @@ public sealed partial class MtlsGatewayService : IDisposable
 
             var updatedVault = new MachineVaultState
             {
-                SchemaVersion = 3,
+                SchemaVersion = 4,
+                VaultGeneration = (existingVault?.VaultGeneration ?? 0UL) + 1UL,
+                PinnedAuthorityEd25519PubKey = authorityEd25519Pub,
+                AuthorityPinSignature = authorityPinSig,
+                ConsumedUnlockNonces = existingVault?.ConsumedUnlockNonces ?? new List<string>(),
                 DeviceId = deviceId,
                 MachineName = machineName,
                 DeviceType = "desktop",
@@ -566,8 +599,64 @@ public sealed partial class MtlsGatewayService : IDisposable
             AssignedVpnIp = vault.AssignedVpnIp,
             LockedGatewayUrl = vault.PinnedGatewayInternalUrl,
             LockedRootCaSha256 = vault.PinnedRootCaSha256,
+            VaultSchemaVersion = vault.SchemaVersion,
+            VaultGeneration = vault.VaultGeneration,
+            IsAuthorityPinned = !string.IsNullOrWhiteSpace(vault.PinnedAuthorityEd25519PubKey),
+            IsKernelImmutableLocked = _vaultService.IsKernelImmutableLocked,
+            DecommissionUnlockedUntilUtc = _vaultService.DecommissionUnlockedUntilUtc?.ToString("u"),
             EnrolledOperators = vault.EnrolledOperators
         };
+    }
+
+    private async Task TryUpgradeVaultV4AttestationAsync(MachineVaultState vault, CancellationToken ct)
+    {
+        if (_permanentHttpClient == null)
+        {
+            return;
+        }
+
+        try
+        {
+            using var content = new StringContent("{}", Encoding.UTF8, "application/json");
+            using HttpResponseMessage resp = await _permanentHttpClient
+                .PostAsync($"{vault.PinnedGatewayInternalUrl}/api/v1/devices/attest-pin", content, ct)
+                .ConfigureAwait(false);
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                return;
+            }
+
+            string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement root = doc.RootElement;
+
+            string pub = root.TryGetProperty("AuthorityEd25519PublicKey", out JsonElement pEl)
+                ? (pEl.GetString() ?? string.Empty)
+                : string.Empty;
+            string sig = root.TryGetProperty("AuthorityPinSignature", out JsonElement sEl)
+                ? (sEl.GetString() ?? string.Empty)
+                : string.Empty;
+
+            if (VaultAttestation.VerifyServerPinSignature(
+                    pub,
+                    sig,
+                    vault.DeviceId,
+                    vault.AssignedVpnIp,
+                    vault.PinnedVpnServerPublicKey,
+                    vault.PinnedRootCaSha256,
+                    vault.ClientCertSha256))
+            {
+                vault.PinnedAuthorityEd25519PubKey = pub;
+                vault.AuthorityPinSignature = sig;
+                await _vaultService.SaveStateAsync(vault, ct).ConfigureAwait(false);
+                _logger.LogInformation("[CTS-VAULT] Upgraded endpoint '{Machine}' to Ed25519-pinned Vault Schema v4.", vault.MachineName);
+            }
+        }
+        catch (Exception ex)
+        {
+            CtsDiagnostics.Trace("CTS-VAULT", $"Deferred Vault v4 Ed25519 pin upgrade: {ex.Message}");
+        }
     }
 
     private async Task ResetPermanentHttpClientAsync(MachineVaultState vault, CancellationToken ct)
