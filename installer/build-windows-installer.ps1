@@ -123,7 +123,7 @@ if (-not $IsccExe) {
 if (-not $IsccExe) {
     Write-Warning "Staging completed at '$StagingRoot', but Inno Setup (ISCC.exe) was not found."
     Write-Host "Install Inno Setup 7 via:  winget install --id JRSoftware.InnoSetup.7 -e" -ForegroundColor Yellow
-    Write-Host "Then re-run .\build-windows-installer.ps1 to produce CTS-ZeroTrust-Setup-1.3.0-win-x64.exe." -ForegroundColor Yellow
+    Write-Host "Then re-run .\build-windows-installer.ps1 to produce CTS-ZeroTrust-Setup-1.4.0-win-x64.exe." -ForegroundColor Yellow
     exit 0
 }
 
