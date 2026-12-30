@@ -36,7 +36,7 @@ echo "==========================================================================
 
 git add -A
 
-# Pre-commit Secret & Large-Binary Safety Net
+# Pre-commit Secret & Large-Binary Safety Net (--diff-filter=d skips staged deletions)
 FORBIDDEN=()
 OVERSIZED=()
 while IFS= read -r -d '' f; do
@@ -52,14 +52,12 @@ while IFS= read -r -d '' f; do
             ;;
     esac
 
-    if [[ -f "${f}" ]]; then
-        FSIZE="$(wc -c < "${f}")"
-        if (( FSIZE > 26214400 )); then
-            OVERSIZED+=("${f} ($(( FSIZE / 1048576 )) MiB)")
-            git reset -q HEAD -- "${f}" || true
-        fi
+    FSIZE="$(git cat-file -s ":${f}" 2>/dev/null || echo 0)"
+    if (( FSIZE > 26214400 )); then
+        OVERSIZED+=("${f} ($(( FSIZE / 1048576 )) MiB)")
+        git reset -q HEAD -- "${f}" || true
     fi
-done < <(git diff --cached --name-only -z)
+done < <(git diff --cached --diff-filter=d --name-only -z)
 
 if (( ${#FORBIDDEN[@]} > 0 )); then
     for bad in "${FORBIDDEN[@]}"; do
