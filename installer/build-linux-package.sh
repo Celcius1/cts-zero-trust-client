@@ -26,7 +26,7 @@ echo "[Cel-Tech-Serv ZTE] Compiling libcts_endpoint_native.so (C++20 dlopen shim
 g++ -std=c++20 -O2 -Wall -Wextra -shared -fPIC \
     "${ROOT_DIR}/native/linux/cts_endpoint_native.cpp" \
     -o "${STAGE_DIR}/daemon/libcts_endpoint_native.so" \
-    -ldl
+    -ldl -lutil
 chmod 0755 "${STAGE_DIR}/daemon/libcts_endpoint_native.so"
 
 echo "[Cel-Tech-Serv ZTE] Publishing CTS.ZeroTrust.UI v${VERSION} (linux-x64)..."

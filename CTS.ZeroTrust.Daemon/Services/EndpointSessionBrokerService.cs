@@ -273,11 +273,25 @@ public sealed class EndpointSessionBrokerService : IDisposable
             int maxW = 1600;
             int maxH = 900;
             int displayIdx = 0;
+            int ptyCols = 120;
+            int ptyRows = 32;
+            string ptyId = string.Empty;
+            string stdinB64 = string.Empty;
+            string actor = root.TryGetProperty("actor", out JsonElement actEl) && actEl.ValueKind == JsonValueKind.String
+                ? (actEl.GetString() ?? "operator")
+                : "operator";
+
             if (root.TryGetProperty("args", out JsonElement argsEl) && argsEl.ValueKind == JsonValueKind.Object)
             {
                 if (argsEl.TryGetProperty("max_width", out JsonElement wEl) && wEl.TryGetInt32(out int pw)) maxW = pw;
                 if (argsEl.TryGetProperty("max_height", out JsonElement hEl) && hEl.TryGetInt32(out int ph)) maxH = ph;
                 if (argsEl.TryGetProperty("display", out JsonElement dEl) && dEl.TryGetInt32(out int pd)) displayIdx = pd;
+                if (argsEl.TryGetProperty("cols", out JsonElement cEl) && cEl.TryGetInt32(out int pc)) ptyCols = pc;
+                if (argsEl.TryGetProperty("rows", out JsonElement rEl) && rEl.TryGetInt32(out int pr)) ptyRows = pr;
+                if (argsEl.TryGetProperty("pty_id", out JsonElement pidEl) && pidEl.ValueKind == JsonValueKind.String)
+                    ptyId = pidEl.GetString() ?? string.Empty;
+                if (argsEl.TryGetProperty("stdin_b64", out JsonElement inEl) && inEl.ValueKind == JsonValueKind.String)
+                    stdinB64 = inEl.GetString() ?? string.Empty;
             }
 
             byte statusByte = 1;
@@ -292,6 +306,38 @@ public sealed class EndpointSessionBrokerService : IDisposable
                 case "capture_snapshot":
                     replyBody = EndpointNativeShim.CaptureDisplayPng(maxW, maxH, displayIdx);
                     break;
+
+                case "pty_open":
+                {
+                    var (ok, json) = EndpointTerminalService.OpenSession(ptyCols, ptyRows, actor);
+                    statusByte = ok ? (byte)1 : (byte)0;
+                    replyBody = Encoding.UTF8.GetBytes(json);
+                    break;
+                }
+
+                case "pty_io":
+                {
+                    var (ok, json) = EndpointTerminalService.ExchangeIo(ptyId, stdinB64);
+                    statusByte = ok ? (byte)1 : (byte)0;
+                    replyBody = Encoding.UTF8.GetBytes(json);
+                    break;
+                }
+
+                case "pty_resize":
+                {
+                    var (ok, json) = EndpointTerminalService.ResizeSession(ptyId, ptyCols, ptyRows);
+                    statusByte = ok ? (byte)1 : (byte)0;
+                    replyBody = Encoding.UTF8.GetBytes(json);
+                    break;
+                }
+
+                case "pty_close":
+                {
+                    var (ok, json) = EndpointTerminalService.CloseSession(ptyId);
+                    statusByte = ok ? (byte)1 : (byte)0;
+                    replyBody = Encoding.UTF8.GetBytes(json);
+                    break;
+                }
 
                 default:
                     statusByte = 0;

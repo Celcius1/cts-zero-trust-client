@@ -14,9 +14,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
+#include <csignal>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pty.h>
+#include <sys/wait.h>
+#include <termios.h>
 #include <fstream>
 #include <mutex>
 #include <pwd.h>
@@ -1674,6 +1680,170 @@ int cts_capture_display_bgra(
     int* out_height)
 {
     return cts_capture_display_bgra_ex(0, max_width, max_height, out_bgra, out_capacity, out_width, out_height);
+}
+
+int cts_pty_open(int cols, int rows, int* out_pid) {
+    if (!out_pid) return -1;
+    *out_pid = -1;
+
+    winsize ws{};
+    ws.ws_col = static_cast<unsigned short>(std::clamp(cols, 40, 300));
+    ws.ws_row = static_cast<unsigned short>(std::clamp(rows, 10, 120));
+
+    int master_fd = -1;
+    int slave_fd  = -1;
+    if (::openpty(&master_fd, &slave_fd, nullptr, nullptr, &ws) != 0) {
+        return -1;
+    }
+
+    const char* shell_bin = "/bin/bash";
+    if (::access(shell_bin, X_OK) != 0) {
+        shell_bin = "/bin/sh";
+    }
+
+    // Prepare execve arguments & environment before fork() so child runs strictly async-signal-safe syscalls
+    char arg0[] = "-bash";
+    char arg0_sh[] = "-sh";
+    char* const child_argv_bash[] = {arg0, nullptr};
+    char* const child_argv_sh[]   = {arg0_sh, nullptr};
+    char* const* chosen_argv = (std::strcmp(shell_bin, "/bin/bash") == 0) ? child_argv_bash : child_argv_sh;
+
+    char env_term[] = "TERM=xterm-256color";
+    char env_path[] = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    char env_home[] = "HOME=/root";
+    char env_lang[] = "LANG=C.UTF-8";
+    char* const child_env[] = {env_term, env_path, env_home, env_lang, nullptr};
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        (void)::close(master_fd);
+        (void)::close(slave_fd);
+        return -1;
+    }
+
+    if (pid == 0) {
+        (void)::close(master_fd);
+        (void)::setsid();
+        (void)::ioctl(slave_fd, TIOCSCTTY, 0);
+
+        (void)::dup2(slave_fd, STDIN_FILENO);
+        (void)::dup2(slave_fd, STDOUT_FILENO);
+        (void)::dup2(slave_fd, STDERR_FILENO);
+        if (slave_fd > STDERR_FILENO) {
+            (void)::close(slave_fd);
+        }
+
+        for (int fd = 3; fd < 1024; ++fd) {
+            (void)::close(fd);
+        }
+
+        ::signal(SIGINT, SIG_DFL);
+        ::signal(SIGQUIT, SIG_DFL);
+        ::signal(SIGTERM, SIG_DFL);
+        ::signal(SIGHUP, SIG_DFL);
+        ::signal(SIGPIPE, SIG_DFL);
+
+        ::execve(shell_bin, chosen_argv, child_env);
+        ::_exit(127);
+    }
+
+    (void)::close(slave_fd);
+    const int fd_flags = ::fcntl(master_fd, F_GETFD, 0);
+    if (fd_flags != -1) (void)::fcntl(master_fd, F_SETFD, fd_flags | FD_CLOEXEC);
+    const int fl_flags = ::fcntl(master_fd, F_GETFL, 0);
+    if (fl_flags != -1) (void)::fcntl(master_fd, F_SETFL, fl_flags | O_NONBLOCK);
+
+    *out_pid = static_cast<int>(pid);
+    return master_fd;
+}
+
+int cts_pty_read(
+    int master_fd,
+    int pid,
+    std::uint8_t* out_buf,
+    int max_len,
+    int* out_exited,
+    int* out_exit_code)
+{
+    if (master_fd < 0 || !out_buf || max_len <= 0 || !out_exited || !out_exit_code) {
+        return -1;
+    }
+
+    *out_exited = 0;
+    *out_exit_code = 0;
+
+    ssize_t n = ::read(master_fd, out_buf, static_cast<std::size_t>(max_len));
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == EIO) {
+            n = 0;
+        } else {
+            n = 0;
+        }
+    }
+
+    if (pid > 0) {
+        int status = 0;
+        const pid_t w = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+        if (w == static_cast<pid_t>(pid)) {
+            *out_exited = 1;
+            if (WIFEXITED(status)) {
+                *out_exit_code = WEXITSTATUS(status);
+            } else if (WIFSIGNALED(status)) {
+                *out_exit_code = 128 + WTERMSIG(status);
+            }
+        } else if (w == -1 && errno == ECHILD) {
+            *out_exited = 1;
+        }
+    }
+
+    return static_cast<int>(n);
+}
+
+int cts_pty_write(int master_fd, const std::uint8_t* data, int len) {
+    if (master_fd < 0 || !data || len <= 0) return 0;
+
+    int written = 0;
+    while (written < len) {
+        pollfd pfd{master_fd, POLLOUT, 0};
+        const int prc = ::poll(&pfd, 1, 400);
+        if (prc <= 0) break;
+
+        const ssize_t wn = ::write(master_fd, data + written, static_cast<std::size_t>(len - written));
+        if (wn < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        written += static_cast<int>(wn);
+    }
+    return written;
+}
+
+int cts_pty_resize(int master_fd, int cols, int rows) {
+    if (master_fd < 0) return -1;
+    winsize ws{};
+    ws.ws_col = static_cast<unsigned short>(std::clamp(cols, 40, 300));
+    ws.ws_row = static_cast<unsigned short>(std::clamp(rows, 10, 120));
+    return ::ioctl(master_fd, TIOCSWINSZ, &ws);
+}
+
+void cts_pty_close(int master_fd, int pid) {
+    if (master_fd >= 0) {
+        (void)::close(master_fd);
+    }
+    if (pid > 0) {
+        (void)::kill(-static_cast<pid_t>(pid), SIGHUP);
+        (void)::kill(static_cast<pid_t>(pid), SIGTERM);
+        int status = 0;
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            const pid_t w = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+            if (w == static_cast<pid_t>(pid) || (w == -1 && errno == ECHILD)) {
+                return;
+            }
+            ::usleep(15000);
+        }
+        (void)::kill(static_cast<pid_t>(pid), SIGKILL);
+        (void)::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+    }
 }
 
 } // extern "C"

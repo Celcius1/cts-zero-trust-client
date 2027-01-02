@@ -3154,9 +3154,20 @@ public sealed class SduiRenderer
 
     private Control BuildTerminalSession(JsonElement props)
     {
+        string id = GetStr(props, "id", Guid.NewGuid().ToString("N"));
         string title = GetStr(props, "title", "Proxied Zero-Trust Shell");
         string sessionUrl = GetStr(props, "session_endpoint");
+        string protocol = GetStr(props, "protocol");
         bool readOnly = GetBool(props, "read_only", false);
+
+        if (!IsInDesignMode &&
+            (protocol.Equals("zte_pty", StringComparison.OrdinalIgnoreCase) ||
+             sessionUrl.StartsWith("/api/v1/endpoints", StringComparison.OrdinalIgnoreCase)))
+        {
+            var ptyWidget = new SduiInteractiveTerminalControl(_api, title, sessionUrl, readOnly);
+            RegisterRefreshTarget(id, ptyWidget, _ => ptyWidget.ReloadEndpointsAsync());
+            return ptyWidget;
+        }
 
         var outputBox = new TextBox
         {
